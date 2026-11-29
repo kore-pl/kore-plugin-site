@@ -90,22 +90,43 @@ func (s *siteService) create(p siteParams) (siteCreateResult, *pluginapi.Error) 
 		}
 	}
 
+	// 真实生效 = 校验与重载都**真的执行且成功**。mode=off 时两条命令都被跳过，
+	// 配置虽然写进磁盘，但没有任何服务加载它——不能把「写盘成功」当「站点已建好」。
+	defaultRoot, _ := defaultSiteRoot(p.Domain)
+	proposedRoot := p.Root
+	if strings.TrimSpace(proposedRoot) == "" {
+		proposedRoot = defaultRoot
+	}
+	applied := testOutcome.ran && testOutcome.err == nil && reloadOutcome.ran && reloadOutcome.err == nil
 	result := siteCreateResult{
 		nginxStatus:   s.runner.status(),
 		Domain:        p.Domain,
 		VHostPath:     path,
+		Root:          proposedRoot,
+		DefaultRoot:   defaultRoot,
 		DefaultServer: false,
 		TestPassed:    testOutcome.ran && testOutcome.err == nil,
 		Reloaded:      reloadOutcome.ran && reloadOutcome.err == nil,
-		Applied:       true,
+		Applied:       applied,
+		ConfigSaved:   true,
+		Status:        siteStatusSavedNotApplied,
+		Message:       msgCreateSavedNotApplied,
 		BackupPath:    backup,
 		Created:       created,
 		TestSkipped:   !testOutcome.ran,
 		ReloadSkipped: !reloadOutcome.ran,
 	}
+	if applied {
+		result.Status = siteStatusApplied
+		result.Message = ""
+	}
 	// PHP 状态从**实际落盘的 vhost** 解析，而不是回显入参意图：
 	// 万一渲染层没写出 PHP 块，这里必须如实报 php_enabled=false（否则就是本缺陷同款自嗨）。
 	if content, readErr := os.ReadFile(path); readErr == nil {
+		// 站点根同样以**实际落盘内容**为准（显式 root / 既有站点保留旧根 / 默认根都可能）。
+		if writtenRoot := parseRootDirective(string(content)); writtenRoot != "" {
+			result.Root = writtenRoot
+		}
 		if written := parsePHPState(scanBlocks(string(content))); written != nil {
 			result.PHPEnabled = true
 			result.PHPVersion = written.Version
@@ -128,10 +149,10 @@ func (s *siteService) delete(domain string) (siteDeleteResult, *pluginapi.Error)
 		return siteDeleteResult{}, perr
 	}
 	if !deleted {
-		// 幂等：没有可删的托管站点，不改配置自然也不需要 reload。
+		// 幂等：没有可删的托管站点，不改配置自然也不需要 reload（目标态已达成）。
 		return siteDeleteResult{
 			nginxStatus: s.runner.status(),
-			Domain:      domain, VHostPath: path, Applied: true, Deleted: false,
+			Domain:      domain, VHostPath: path, Applied: true, Status: siteStatusApplied, Deleted: false,
 			TestSkipped: true, ReloadSkipped: true,
 		}, nil
 	}
@@ -163,16 +184,24 @@ func (s *siteService) delete(domain string) (siteDeleteResult, *pluginapi.Error)
 		}
 	}
 
-	return siteDeleteResult{
+	applied := testOutcome.ran && testOutcome.err == nil && reloadOutcome.ran && reloadOutcome.err == nil
+	result := siteDeleteResult{
 		nginxStatus:   s.runner.status(),
 		Domain:        domain,
 		VHostPath:     path,
-		Applied:       true,
+		Applied:       applied,
+		Status:        siteStatusSavedNotApplied,
+		Message:       msgDeleteSavedNotApplied,
 		Deleted:       true,
 		BackupPath:    backup,
 		TestPassed:    testOutcome.ran && testOutcome.err == nil,
 		Reloaded:      reloadOutcome.ran && reloadOutcome.err == nil,
 		TestSkipped:   !testOutcome.ran,
 		ReloadSkipped: !reloadOutcome.ran,
-	}, nil
+	}
+	if applied {
+		result.Status = siteStatusApplied
+		result.Message = ""
+	}
+	return result, nil
 }

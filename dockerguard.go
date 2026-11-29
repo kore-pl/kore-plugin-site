@@ -48,9 +48,38 @@ func preflightDockerWrite(settings pluginSettings) *pluginapi.Error {
 	return nil
 }
 
-// preflightWrite 是 siteService 的写路径闸门：host/off 直接放行，docker 模式必须过校验。
+// preflightWrite 是 siteService 的写路径闸门：先保证「写目标」与「回报/冲突检查目录」
+// 同源，再做 docker 模式挂载校验；host/off 无额外要求。
 func (s *siteService) preflightWrite() *pluginapi.Error {
+	if perr := s.checkConfDirConsistency(); perr != nil {
+		return perr
+	}
 	return preflightDockerWrite(s.settings)
+}
+
+// checkConfDirConsistency 在走内核受控写/删除时，要求 host_conf_dir 与协议类别目录一致。
+//
+// 受控写把文件固定写到 /etc/nginx/conf.d（目录不由插件决定），而插件读 vhost、查同名
+// 宿主残留、回报路径也用 store.dir；若 host_conf_dir 指向别处，写入与回报就会分叉
+// （方案 §1.2E：create 末尾读不到真实文件、E_CONFLICT 检查失效）。这里 fail-closed，
+// 让用户显式改回默认目录，而不是静默读写两处。
+func (s *siteService) checkConfDirConsistency() *pluginapi.Error {
+	if !s.store.usesChannel() && !s.store.usesDeleteChannel() {
+		return nil
+	}
+	// 手工构造的 store（单测替身）不一定带 settings；没有显式配置就没有分叉可言。
+	configured := strings.TrimSpace(s.settings.HostConfDir)
+	if configured == "" {
+		return nil
+	}
+	configured = filepath.Clean(configured)
+	if configured == s.store.dir {
+		return nil
+	}
+	return invalidParam(
+		"配置路径分叉：内核受控写固定写入 " + s.store.dir + "，但 host_conf_dir=" + configured +
+			"；请把 host_conf_dir 改为 " + s.store.dir + "（或恢复默认值）后重试。",
+	)
 }
 
 // checkWritableConfDir 校验宿主 conf.d：存在、是目录、可写（在目录内建临时文件探测）。

@@ -92,7 +92,7 @@ func needRootCommandErr(out commandOutcome, what string) *pluginapi.Error {
 //   - 内核通道回 E_NEED_ROOT → 同码 + 受控写口径 hint；
 //   - 通道回其它协议错误 → 保留 code/message/hint（不吞、不改写成成功）；
 //   - 本地回落写盘遇到「root 属主 + 非 root」→ E_NEED_ROOT（旧路径的边界用例）。
-func vhostWriteErr(err error) *pluginapi.Error {
+func vhostWriteErr(dir string, err error) *pluginapi.Error {
 	var failure *rootActionFailure
 	if errors.As(err, &failure) {
 		if failure.Code == pluginapi.E_NEED_ROOT {
@@ -105,7 +105,7 @@ func vhostWriteErr(err error) *pluginapi.Error {
 		}
 		return protocolErr
 	}
-	if perr := needRootForConfDir(vhostDir(), err); perr != nil {
+	if perr := needRootForConfDir(dir, err); perr != nil {
 		return perr
 	}
 	return internalErr("写入 vhost 失败: " + err.Error())
@@ -115,7 +115,7 @@ func vhostWriteErr(err error) *pluginapi.Error {
 //   - 内核通道回 E_NEED_ROOT → 同码 + 受控删除口径 hint；
 //   - 通道回其它协议错误 → 保留 code/message/hint（不吞、不改写成成功）；
 //   - 本地回落 os.Remove 遇「root 属主 + 非 root」→ E_NEED_ROOT（旧路径的边界用例）。
-func vhostDeleteErr(err error) *pluginapi.Error {
+func vhostDeleteErr(dir string, err error) *pluginapi.Error {
 	var failure *rootActionFailure
 	if errors.As(err, &failure) {
 		if failure.Code == pluginapi.E_NEED_ROOT {
@@ -128,10 +128,20 @@ func vhostDeleteErr(err error) *pluginapi.Error {
 		}
 		return protocolErr
 	}
-	if perr := needRootForConfDir(vhostDir(), err); perr != nil {
+	if perr := needRootForConfDir(dir, err); perr != nil {
 		return perr
 	}
 	return internalErr("删除 vhost 失败: " + err.Error())
+}
+
+// conflictErr 构造带具体路径的 E_CONFLICT，并把「怎么处理」放进 detail.hint，
+// 让前端能直接展示建议（不是笼统一句「目标已存在或状态冲突」）。
+func conflictErr(message, hint string) *pluginapi.Error {
+	protocolErr := &pluginapi.Error{Code: pluginapi.E_CONFLICT, Message: message}
+	if raw, err := json.Marshal(map[string]string{"hint": hint}); err == nil {
+		protocolErr.Detail = raw
+	}
+	return protocolErr
 }
 
 // needRootForConfDir 在「conf.d 不可写 **且** 属主是 root **且** 当前进程非 root」时

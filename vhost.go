@@ -38,12 +38,27 @@ type vhostWriteFunc func(domain string, content []byte) error
 // vhostDeleteFunc 删一个 vhost 片段；domain 用于定位 kore-site-<domain>.conf。
 type vhostDeleteFunc func(domain string) error
 
+// protocolVHostDir 是内核 file_write 类别 nginx.conf.d 的固定目标目录（ADR-0052）。
+//
+// 受控写请求只带「单层文件名 + 正文」，目录由协议类别决定、插件无权指定；因此
+// **走通道时**读写 / 冲突检查 / 回报路径必须同源指向这里，不能再用可配置的
+// host_conf_dir——否则 root 服务 + 自定义 host_conf_dir 会出现「写到 A、读/查冲突在 B」
+// 的分叉（方案 §1.2E）。未接内核（本地/单测）仍按配置目录回落。
+const protocolVHostDir = "/etc/nginx/conf.d"
+
 // newVHostStore 用当前配置的 conf.d 目录构造 store。
+// 通道可用时目录固定为协议类别目录（写入目标的唯一真源），保证写入与回报同源。
 func newVHostStore() *vhostStore {
+	writer := vhostWriteFuncFromEnv()
+	deleter := vhostDeleteFuncFromEnv()
+	dir := vhostDir()
+	if writer != nil || deleter != nil {
+		dir = protocolVHostDir
+	}
 	return &vhostStore{
-		dir:     vhostDir(),
-		writer:  vhostWriteFuncFromEnv(),
-		deleter: vhostDeleteFuncFromEnv(),
+		dir:     dir,
+		writer:  writer,
+		deleter: deleter,
 	}
 }
 
@@ -304,10 +319,11 @@ func (s *vhostStore) createLocked(p siteParams, php *phpState) (string, string, 
 	if !existed {
 		if _, statErr := os.Stat(path); statErr == nil {
 			// 路径上有宿主已有文件但不在清单里：拒绝覆盖，防止误伤。
-			return "", "", false, &pluginapi.Error{
-				Code:    pluginapi.E_CONFLICT,
-				Message: "目标 vhost 已存在但不在本插件清单中，拒绝覆盖: " + path,
-			}
+			// E_CONFLICT 必须给出**完整路径**与处理建议，不能只说「冲突」。
+			return "", "", false, conflictErr(
+				"目标 vhost 已存在但不在本插件清单中，拒绝覆盖: "+path,
+				"这是宿主已有的文件，插件不会自动删除或覆盖；请把它改名或迁移到别处后重试。",
+			)
 		}
 	}
 
@@ -334,7 +350,7 @@ func (s *vhostStore) createLocked(p siteParams, php *phpState) (string, string, 
 		if backup != "" {
 			_ = os.Rename(backup, path) // 尽力恢复，不覆盖更严重的错误
 		}
-		return "", "", false, vhostWriteErr(err)
+		return "", "", false, vhostWriteErr(s.dir, err)
 	}
 
 	next := m
@@ -411,10 +427,10 @@ func (s *vhostStore) deleteLocked(domain string) (string, string, bool, *plugina
 		return path, "", false, nil
 	}
 	if managed != path {
-		return "", "", false, &pluginapi.Error{
-			Code:    pluginapi.E_CONFLICT,
-			Message: "清单中的 vhost 路径与当前配置不一致，拒绝删除: " + managed,
-		}
+		return "", "", false, conflictErr(
+			"清单中的 vhost 路径与当前配置不一致，拒绝删除: "+managed+"（当前路径 "+path+"）",
+			"请先确认 host_conf_dir / 内核受控写目录是否被改过；插件不会按旧路径误删宿主文件。",
+		)
 	}
 	if err := s.validateManagedPath(managed); err != nil {
 		return "", "", false, internalErr("清单路径校验失败: " + err.Error())
@@ -437,7 +453,7 @@ func (s *vhostStore) deleteLocked(domain string) (string, string, bool, *plugina
 		}
 	}
 	if err := s.deleteVHost(domain); err != nil {
-		return "", "", false, vhostDeleteErr(err)
+		return "", "", false, vhostDeleteErr(s.dir, err)
 	}
 	next := m
 	next.Sites = make(map[string]string, len(m.Sites))

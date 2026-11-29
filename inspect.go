@@ -11,12 +11,20 @@ import (
 // list 返回清单内每条站点的 exists/test_ok/reloaded 真实状态。
 // nginx -t 与 nginx -T 各只跑一次，按域名逐条比对 server_name。
 func (s *siteService) list() (siteListResult, *pluginapi.Error) {
+	result := siteListResult{nginxStatus: s.runner.status(), DefaultRootBase: defaultSiteRootBase()}
+	// off 时给两条可执行下一步的数据：本机包管理器安装命令 + 已检测到的 nginx 容器。
+	// 探测失败/识别不出时字段为空，前端据此隐藏或降级，不编造命令。
+	if s.runner.mode == nginxModeOff {
+		result.InstallCommand = nginxInstallCommand()
+		result.NginxContainer = detectNginxContainer()
+	}
 	sites, perr := s.store.list()
 	if perr != nil {
 		return siteListResult{}, perr
 	}
 	if len(sites) == 0 {
-		return siteListResult{nginxStatus: s.runner.status(), Sites: sites, Count: 0, Applied: true}, nil
+		result.Sites, result.Count, result.Applied = sites, 0, true
+		return result, nil
 	}
 	testOutcome := s.runner.runTest()
 	dumpOutcome := s.runner.runDump()
@@ -44,7 +52,8 @@ func (s *siteService) list() (siteListResult, *pluginapi.Error) {
 		}
 	}
 	applied := testOK && allExists && (!dumpOutcome.ran || allLoaded)
-	return siteListResult{nginxStatus: s.runner.status(), Sites: sites, Count: len(sites), Applied: applied}, nil
+	result.Sites, result.Count, result.Applied = sites, len(sites), applied
+	return result, nil
 }
 
 // status 检查单站点四个独立信号，不修改任何文件、不触发 reload。

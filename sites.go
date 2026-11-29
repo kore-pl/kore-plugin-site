@@ -46,18 +46,47 @@ type siteListResult struct {
 	Sites   []siteInfo `json:"sites"`
 	Count   int        `json:"count"`
 	Applied bool       `json:"applied"`
+	// DefaultRootBase 是未显式指定 root 时新站点默认根的父目录（不含域名）。
+	// 前端据此展示「将落在哪里」，不写死 /var/www；实际落盘根见 create.root。
+	DefaultRootBase string `json:"default_root_base"`
+	// InstallCommand 是 off 时有 nginx 安装命令可复制的白话下一步（按 /etc/os-release 识别）；
+	// 识别不出包管理器时为空，前端不给可复制命令，避免让用户执行猜出来的命令。
+	InstallCommand string `json:"nginx_install_command,omitempty"`
+	// NginxContainer 是探测到的运行中 nginx 容器名（不自动接管；前端给「连接该容器」按钮）。
+	NginxContainer string `json:"nginx_container,omitempty"`
 }
 
+// 建站/删站结果的显式状态枚举（G-24：不用裸字符串猜语义）。
+const (
+	// siteStatusApplied 表示配置落盘且 nginx 校验/重载都真的执行成功。
+	siteStatusApplied = "applied"
+	// siteStatusSavedNotApplied 表示配置已保存，但本机没有可用的 nginx（或命令被显式关闭），
+	// 校验/重载被跳过——**配置保存 ≠ 已生效**，调用方不得按成功渲染。
+	siteStatusSavedNotApplied = "saved_not_applied"
+)
+
+// msgCreateSavedNotApplied 是 mode=off 建站的白话说明：既说清已保存，也给出下一步。
+const msgCreateSavedNotApplied = "配置已保存，但本机没有可用的 nginx，尚未生效：安装并启动 nginx 后重新建站即可生效（也可以在「连接配置」里连接已检测到的 nginx 容器）。"
+
+// msgDeleteSavedNotApplied 是 mode=off 删站的白话说明。
+const msgDeleteSavedNotApplied = "配置已删除，但本机没有可用的 nginx，校验与重载未执行：安装并启动 nginx 后再确认一次即可。"
+
 // siteCreateResult 描述 site.create 的实际落盘与生效结果。
-// Applied 表示写入后校验/重载均未失败（任一环节被显式关闭时由对应 skipped 标记说明）。
+// Applied **只**在 nginx 校验与重载真的执行且成功时为 true；mode=off（无 nginx）
+// 时配置可以保存，但 Applied=false + Status=saved_not_applied，不再冒充成功。
 type siteCreateResult struct {
 	nginxStatus
 	Domain        string `json:"domain"`
 	VHostPath     string `json:"vhost_path"`
+	Root          string `json:"root"`
+	DefaultRoot   string `json:"default_root"`
 	DefaultServer bool   `json:"default_server"`
 	TestPassed    bool   `json:"test_passed"`
 	Reloaded      bool   `json:"reloaded"`
 	Applied       bool   `json:"applied"`
+	ConfigSaved   bool   `json:"config_saved"`
+	Status        string `json:"status"`
+	Message       string `json:"message,omitempty"`
 	BackupPath    string `json:"backup_path,omitempty"`
 	Created       bool   `json:"created"`
 	TestSkipped   bool   `json:"test_skipped,omitempty"`
@@ -74,6 +103,8 @@ type siteDeleteResult struct {
 	Domain        string `json:"domain"`
 	VHostPath     string `json:"vhost_path"`
 	Applied       bool   `json:"applied"`
+	Status        string `json:"status"`
+	Message       string `json:"message,omitempty"`
 	Deleted       bool   `json:"deleted"`
 	BackupPath    string `json:"backup_path,omitempty"`
 	TestPassed    bool   `json:"test_passed"`

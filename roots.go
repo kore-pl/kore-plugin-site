@@ -32,6 +32,16 @@ func defaultSiteRoot(domain string) (string, bool) {
 	return fmt.Sprintf(defaultRoot, domain), false
 }
 
+// defaultSiteRootBase 返回未显式指定 root 时的默认**父目录**（不含域名）。
+// 与 defaultSiteRoot 同源：注入 KORE_PLUGIN_DATA 时为 <data>/sites，否则 /var/www。
+// 前端用它展示「新站点将落在哪里」，不在页面里写死 /var/www。
+func defaultSiteRootBase() string {
+	if data := os.Getenv(pluginDataEnv); data != "" {
+		return filepath.Join(data, "sites")
+	}
+	return "/var/www"
+}
+
 // mustDefaultSiteRoot 是 parseSiteState 用的单返回值包装（解析期不能返回错误）。
 func mustDefaultSiteRoot(domain string) string {
 	root, _ := defaultSiteRoot(domain)

@@ -121,7 +121,7 @@ func (s *siteService) toggle(domain string, enable bool) (siteToggleResult, *plu
 	if enable {
 		// 先受控写回 conf.d；备份留到 test/reload 成功后删（失败时只能靠它回到停用态）。
 		if err := s.store.writeVHost(domain, content); err != nil {
-			return siteToggleResult{}, vhostWriteErr(err)
+			return siteToggleResult{}, vhostWriteErr(s.store.dir, err)
 		}
 	} else {
 		// 先落备份（插件自有目录可写），再受控删除 conf.d 片段。
@@ -130,7 +130,7 @@ func (s *siteService) toggle(domain string, enable bool) (siteToggleResult, *plu
 		}
 		if err := s.store.deleteVHost(domain); err != nil {
 			_ = os.Remove(disabledPath)
-			return siteToggleResult{}, vhostDeleteErr(err)
+			return siteToggleResult{}, vhostDeleteErr(s.store.dir, err)
 		}
 	}
 

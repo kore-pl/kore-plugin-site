@@ -3,6 +3,32 @@
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 
+## [0.9.0] - 2026-11-29
+
+### 修复
+
+- **mode=off 不再静默成功（方案 DESIGN-CLEAN-SITE §1.2C / P1）**：本机没有 nginx 时
+  `site.create` 虽然能写盘，但 `nginx -t` / `-s reload` 被跳过，旧版仍返回
+  `applied=true, test_skipped=true`——前端据此渲染「站点已建好」并给浏览器 CTA，实际无人服务。
+  现在只在**校验与重载都真的执行且成功**时返回 `applied=true`；否则
+  `applied=false, config_saved=true, status="saved_not_applied"`，并附白话 `message`
+  （配置已保存·未生效，装 nginx 后重新建站即可）。`site.delete` 同口径。
+- **默认站点根不再写死 `/var/www`（P1）**：`site.list` 新增 `default_root_base`
+  （`<KORE_PLUGIN_DATA>/sites` 或历史 `/var/www`），`site.create` 新增 `root`（实际落盘根）
+  与 `default_root`（该域名的默认根）；前端未手改目录时**不提交 root**，由后端决定。
+- **E_CONFLICT 带具体路径与处理建议（P1）**：消息含完整 vhost 路径，`detail.hint` 明确
+  「宿主已有文件，插件不会自动删除或覆盖；请改名或迁移」。
+- **受控写目录与回报路径同源（方案 §1.2E）**：走内核 `file_write`/`file_delete` 时
+  读写、同名冲突检查与回报目录统一为协议类别固定的 `/etc/nginx/conf.d`；
+  若 `host_conf_dir` 指向别处，写路径 fail-closed 返回 E_INVALID 并给出两个路径，
+  不再出现「写到 A、读/查冲突在 B」的分叉。
+
+### 新增
+
+- **无 nginx 时后端给可执行下一步**：`site.list` 在 `nginx_mode=off` 时返回
+  `nginx_install_command`（按 `/etc/os-release` 识别 apt/dnf/apk/pacman/zypper）与
+  `nginx_container`（探测到的运行中 nginx 容器，供前端「一键连接」；识别不出时为空，不猜命令）。
+
 ## [0.8.3] - 2026-11-26
 
 ### 变更

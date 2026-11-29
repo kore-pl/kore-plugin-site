@@ -71,7 +71,7 @@ func (s *siteService) applyEdit(domain string, mutate func(*siteState) *pluginap
 		return applyResult{}, st, perr
 	}
 	if err := s.store.writeVHost(domain, content); err != nil {
-		return applyResult{}, st, vhostWriteErr(err)
+		return applyResult{}, st, vhostWriteErr(s.store.dir, err)
 	}
 
 	testOutcome := s.runner.runTest()
