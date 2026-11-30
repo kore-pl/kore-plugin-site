@@ -50,8 +50,9 @@ func TestCreateOffModeReportsSavedNotApplied(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(confDir, vhostFileName("off-saved.example.com"))); err != nil {
 		t.Fatalf("配置应真的落盘（只保存不生效）: %v", err)
 	}
-	// 默认根由后端解析，前端不需要自己拼 /var/www。
-	if want := filepath.Join(dataDir, "sites", "off-saved.example.com"); created.DefaultRoot != want {
+	// 默认根由后端解析，前端不需要自己拼 /var/www；ADR-0069：注入 KORE_PLUGIN_DATA
+	// 也不改默认根，未显式 root 的站点仍落 /var/www/<domain>（与 v2 策略一致）。
+	if want := "/var/www/off-saved.example.com"; created.DefaultRoot != want {
 		t.Fatalf("default_root=%q 期望 %q", created.DefaultRoot, want)
 	}
 	if created.Root != created.DefaultRoot {
@@ -77,12 +78,12 @@ func TestCreateAppliedStatusWhenCommandsRun(t *testing.T) {
 }
 
 // TestListReturnsDefaultRootBase 断言 list 回报默认根父目录（前端据此展示，不写死 /var/www）。
+// ADR-0069：默认根与 v2 策略同源，注入 KORE_PLUGIN_DATA 时父目录仍是 /var/www。
 func TestListReturnsDefaultRootBase(t *testing.T) {
 	useTempConfDir(t)
-	dataDir := t.TempDir()
-	t.Setenv(pluginDataEnv, dataDir)
+	t.Setenv(pluginDataEnv, t.TempDir())
 	list := decodeResult[siteListResult](t, callOK(t, "site.list", map[string]any{}))
-	if want := filepath.Join(dataDir, "sites"); list.DefaultRootBase != want {
+	if want := "/var/www"; list.DefaultRootBase != want {
 		t.Fatalf("default_root_base=%q 期望 %q", list.DefaultRootBase, want)
 	}
 }

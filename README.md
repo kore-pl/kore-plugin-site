@@ -37,7 +37,7 @@ kore 的 **M2 站点管理插件**（nginx 站点生命周期）。`info.json.de
 | `site.unsetPHP` / `unsetPHP` | 移除 PHP-FPM 块（幂等）。若站点仍启用 PHP 伪静态模板则回 `E_INVALID`（先 `setRewrite none`），避免整站 404。 |
 | `site.getPHP` / `getPHP` | 只读：当前 PHP 状态 + 本机可用 FPM 候选（`available[]`，供前端做版本下拉）。 |
 | `site.traffic` / `traffic` | 只读流量统计：解析 nginx combined access_log（显式 `log_path` > vhost `access_log` > `/var/log/nginx/<domain>.access.log`），返回请求数/字节/独立 IP/状态码分类/热门路径与 IP；读不到日志返回 `available=false` + reason + hint，不编数据。 |
-| 默认站点根 | 未显式传 `root` 时用 `$KORE_PLUGIN_DATA/sites/<domain>`（内核注入；未注入时回退 `/var/www/<domain>` 并打 WARN）；`status`/`list` 对安装目录外的站点根返回 `outside_install` + 迁移提示，不自动搬迁。 |
+| 默认站点根 | 未显式传 `root` 时用 `/var/www/<domain>`（与内核 `nginx.vhost.v2` 策略的 `SiteRootPrefixes` 一致；ADR-0069）。`KORE_PLUGIN_DATA` 被检测到但**不作默认根**，只打一条一次性 WARN 说明零侵入默认根待单独策略评审；`status`/`list` 对安装目录外的站点根返回 `outside_install` + 提示，不自动搬迁。 |
 | `site.config.get` / `config.get` | 返回 5 个配置项的 schema、当前值与来源（`file` / `env` / `default`）。只读。 |
 | `site.config.set` / `config.set` | 校验 → 原子写 `<KORE_STATE_DIR>/config.json`（0600）→ 下一次调用立即生效（`restart_required=false`）。 |
 | `kore.ping` / `kore.reload` / `kore.shutdown` | 协议必选方法；`kore.reload` 无外部配置，`config_digest` 为空。 |
@@ -203,7 +203,7 @@ KORE_HOST_CONF_DIR=/tmp/kore-site-cnf \
 
 ```bash
 make build   # CGO_ENABLED=0 GOAMD64=v1 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/site .
-make dist    # 产出 dist/site-0.9.0.tar.gz（info.json + bin/site + SHA256SUMS）与同名 .sha256
+make dist    # 产出 dist/site-0.10.1.tar.gz（info.json + bin/site + SHA256SUMS）与同名 .sha256
 make check   # gofmt → go vet → go test -timeout 200s
 ```
 
@@ -245,9 +245,9 @@ L2 反代后端是 `tests/e2e/testdata/backend`（`CGO_ENABLED=0` 静态二进�
 - **贡献**：[CONTRIBUTING.md](CONTRIBUTING.md)（构建、门禁、发版、边界）。
 - **安全**：[SECURITY.md](SECURITY.md)——漏洞不要开公开 issue。
 - **行为准则**：[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
-- **兼容性**：`protocol: kore.plugin.v1` · `requires_kore: >=0.1.1 <0.2.0` · `lifecycle: resident` · 深度等级 `production`。
+- **兼容性**：`protocol: kore.plugin.v1` · `requires_kore: >=0.1.15 <0.2.0` · `lifecycle: resident` · 深度等级 `production`。
 - **验证方式**：本地 `make check` 优先（GitHub CI 只手动触发，Gitea CI 按版本 tag 触发；发布前 `make dist` 连跑两次核对 sha 一致）。
-- **发布产物**：`make dist` → `dist/site-0.9.0.tar.gz` + `.sha256`（位级可复现，连跑两次 sha 相同）。
+- **发布产物**：`make dist` → `dist/site-0.10.1.tar.gz` + `.sha256`（位级可复现，连跑两次 sha 相同）。
 - **相关仓库**：[索引 kore-plugins](https://github.com/kore-pl/kore-plugins) · [协议文档](https://github.com/kore-pl/kore/blob/main/docs/PLUGIN-PROTOCOL.md) · [SDK 指南](https://github.com/kore-pl/kore/blob/main/docs/PLUGIN-SDK.md)
 
 

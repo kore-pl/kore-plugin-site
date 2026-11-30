@@ -3,6 +3,22 @@
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 
+## [0.10.1] - 2026-12-01
+
+### 修复
+
+- **默认站点根回归 `/var/www/<domain>`（ADR-0069）**：未显式指定 `root` 时不再落
+  `$KORE_PLUGIN_DATA/sites/<domain>`，改为与内核 `nginx.vhost.v2` 的
+  `SiteRootPrefixes` 一致的 `/var/www/<domain>`。0.10.0 在真内核上未传 `root` 的建站
+  会被受控写以「站点根不在允许前缀内」拒绝（`E_INVALID`，WAF P1 E2E P1-1）；
+  本版本起默认路径即可建站。显式 `root` 仍永远优先；既有站点不迁移。
+- **`KORE_PLUGIN_DATA` 检测保留为提示**：检测到该变量时打一条一次性 WARN，说明零侵入
+  默认根（`<data>/sites/<domain>`）待单独策略评审（ADR-0069）；不改变默认根、不静默落盘。
+- **`site.list.default_root_base` 同步为 `/var/www`**：前端「新站点将落在哪里」与后端
+  同源，不再展示插件数据目录。
+- **`outside_install` 提示更新**：不再提示未实现的 `site.move`，改为说明当前
+  `nginx.vhost.v2` 策略只允许 `/var/www/`、零侵入默认根待 ADR-0069 复审，且不自动搬迁。
+
 ## [0.10.0] - 2026-11-30
 
 ### 新增
