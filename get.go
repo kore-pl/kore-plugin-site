@@ -14,6 +14,8 @@ type sslSummary struct {
 	KeyPath    string `json:"key_path,omitempty"`
 	ForceHTTPS bool   `json:"force_https"`
 	Protocols  string `json:"protocols,omitempty"`
+	// TLSPort 是 vhost 里实际生效的 `listen <port> ssl` 端口（旧 vhost 为 443）。
+	TLSPort int `json:"tls_port,omitempty"`
 }
 
 type rewriteSummary struct {
@@ -102,6 +104,7 @@ func getHandler(svc *siteService, raw json.RawMessage) (any, *pluginapi.Error) {
 			KeyPath:    st.SSL.KeyPath,
 			ForceHTTPS: st.SSL.ForceHTTPS,
 			Protocols:  sslProtocols,
+			TLSPort:    st.SSL.tlsPort(),
 		}
 	}
 	if st.Proxy != nil {

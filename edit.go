@@ -28,13 +28,19 @@ type applyResult struct {
 	ReloadSkipped bool   `json:"reload_skipped,omitempty"`
 }
 
+// applyOption 是调用方专用的错误增强钩子：仅在校验/重载命令真实失败后调用，
+// 返回非 nil 时接管该错误（例如把「特权端口绑定被拒」翻译成端口相关的可操作提示）。
+// 返回 nil 表示不接管，继续走通用的 needRootCommandErr / E_INVALID 语义。
+type applyOption func(out commandOutcome, st siteState) *pluginapi.Error
+
 // applyEdit 是 L2 全部写能力共用的编排（复用 v1 create/delete 的三段式）：
 //
 //	读现状 → 解析状态 → 回调改状态 → 重渲染 → 备份 → 原子写
 //	→ nginx -t（失败回滚 + E_INVALID）→ nginx -s reload（失败回滚 + E_UPSTREAM）
 //
 // 目标状态与现状字节一致时短路：不写盘、不跑 nginx，回 changed=false。
-func (s *siteService) applyEdit(domain string, mutate func(*siteState) *pluginapi.Error) (applyResult, siteState, *pluginapi.Error) {
+// opts 只在命令真实失败时生效，用于把失败翻译得更可操作（不改变成功路径）。
+func (s *siteService) applyEdit(domain string, mutate func(*siteState) *pluginapi.Error, opts ...applyOption) (applyResult, siteState, *pluginapi.Error) {
 	editMu.Lock()
 	defer editMu.Unlock()
 
@@ -86,6 +92,9 @@ func (s *siteService) applyEdit(domain string, mutate func(*siteState) *pluginap
 			return applyResult{}, st, internalErr(fmt.Sprintf(
 				"nginx 配置校验失败且回滚失败: %v；校验输出: %s", rbErr, describeCommand(testOutcome)))
 		}
+		if perr := applyOptionsErr(opts, testOutcome, st); perr != nil {
+			return applyResult{}, st, perr
+		}
 		if perr := needRootCommandErr(testOutcome, "nginx 配置校验"); perr != nil {
 			return applyResult{}, st, perr
 		}
@@ -97,6 +106,9 @@ func (s *siteService) applyEdit(domain string, mutate func(*siteState) *pluginap
 		if rbErr := snap.restore(); rbErr != nil {
 			return applyResult{}, st, internalErr(fmt.Sprintf(
 				"nginx 重载失败且回滚失败: %v；重载输出: %s", rbErr, describeCommand(reloadOutcome)))
+		}
+		if perr := applyOptionsErr(opts, reloadOutcome, st); perr != nil {
+			return applyResult{}, st, perr
 		}
 		if perr := needRootCommandErr(reloadOutcome, "nginx 重载"); perr != nil {
 			return applyResult{}, st, perr
@@ -115,6 +127,19 @@ func (s *siteService) applyEdit(domain string, mutate func(*siteState) *pluginap
 	result.ReloadSkipped = !reloadOutcome.ran
 	result.Applied = testOutcome.err == nil && reloadOutcome.err == nil
 	return result, st, nil
+}
+
+// applyOptionsErr 依次询问调用方提供的错误增强钩子；第一个非 nil 结果接管错误。
+func applyOptionsErr(opts []applyOption, out commandOutcome, st siteState) *pluginapi.Error {
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		if perr := opt(out, st); perr != nil {
+			return perr
+		}
+	}
+	return nil
 }
 
 // writeBackup 在改动前留一份带时间戳的同目录备份（非 .conf 后缀，不会被 include）。

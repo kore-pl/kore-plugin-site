@@ -66,7 +66,7 @@ func parsePHPState(blocks []blockEntry) *phpState {
 	return &phpState{Version: version, Socket: socket}
 }
 
-// parseSSLState 从 ssl 块还原证书路径；force_https 看是否存在 80 跳转服务块。
+// parseSSLState 从 ssl 块还原证书路径与 TLS 监听端口；force_https 看是否存在 80 跳转服务块。
 func parseSSLState(blocks []blockEntry) *sslState {
 	body, ok := findBlock(blocks, blockKeySSL)
 	if !ok {
@@ -77,7 +77,43 @@ func parseSSLState(blocks []blockEntry) *sslState {
 	if cert == "" || key == "" {
 		return nil
 	}
-	return &sslState{CertPath: cert, KeyPath: key, ForceHTTPS: hasBlock(blocks, blockKeyHTTPRedirect)}
+	port := parseSSLListenPort(body)
+	if port == 0 {
+		// 0.10.1 及更早的 vhost 固定 443，块内一定有 listen 443；走到这里说明是被
+		// 手工改过的片段。按默认 443 渲染（向后兼容），不猜端口、不丢 SSL 块。
+		port = defaultTLSPort
+	}
+	return &sslState{CertPath: cert, KeyPath: key, ForceHTTPS: hasBlock(blocks, blockKeyHTTPRedirect), TLSPort: port}
+}
+
+// parseSSLListenPort 从 ssl 块内取 `listen <port> ssl[ ...];` 的端口；找不到或非法返回 0。
+// 只认带 ssl 选项的 listen：明文 listen 属于站点 HTTP 端口（parseListenPort 负责）。
+func parseSSLListenPort(body []string) int {
+	for _, line := range body {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "listen ") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) < 2 {
+			continue
+		}
+		ssl := false
+		for _, field := range fields[1:] {
+			if strings.TrimSuffix(field, ";") == "ssl" {
+				ssl = true
+				break
+			}
+		}
+		if !ssl {
+			continue
+		}
+		port, err := strconv.Atoi(strings.TrimSuffix(fields[1], ";"))
+		if err == nil && port >= 1 && port <= 65535 {
+			return port
+		}
+	}
+	return 0
 }
 
 // parseRewriteTemplate 从 rewrite 块的 "# template: <name>" 注释还原模板名。
@@ -141,7 +177,7 @@ func parseRedirectRules(blocks []blockEntry) []redirectRule {
 	return rules
 }
 
-// parseListenPort 取第一条"非 ssl"的 listen 指令端口（TLS 监听固定在 443）。
+// parseListenPort 取第一条"非 ssl"的 listen 指令端口（TLS 端口可配置，由 parseSSLListenPort 处理）。
 func parseListenPort(content string) int {
 	for _, line := range strings.Split(content, "\n") {
 		trimmed := strings.TrimSpace(line)

@@ -191,6 +191,9 @@ const (
 	defaultRoot = "/var/www/%s"
 	// defaultPort 是未指定端口时的监听端口。
 	defaultPort = 80
+	// defaultTLSPort 是未指定 tls_port（以及旧 vhost 未记录端口）时的 TLS 监听端口。
+	// 443 是 0.10.1 及更早版本的固定行为，保持默认值即向后兼容。
+	defaultTLSPort = 443
 )
 
 // vhostDir 返回当前插件使用的 conf.d 目录（config.json > 环境变量 > 默认值）。

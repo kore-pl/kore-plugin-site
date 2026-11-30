@@ -39,6 +39,19 @@ type sslState struct {
 	CertPath   string
 	KeyPath    string
 	ForceHTTPS bool
+	// TLSPort 是 `listen <port> ssl;` 的监听端口，默认 443（向后兼容）。
+	// 0 表示「旧 vhost 未记录 / 手工片段缺失」——渲染时按 defaultTLSPort 回退，
+	// 不做任何猜测性迁移。该字段与 vhost 文件互为事实来源：解析、渲染都只认它。
+	TLSPort int
+}
+
+// tlsPort 返回实际渲染用的 TLS 监听端口：合法值原样使用，0/越界回退默认 443。
+// 越界只可能来自被手工改坏的旧文件；渲染层不把非法值写回配置。
+func (s *sslState) tlsPort() int {
+	if s != nil && s.TLSPort >= 1 && s.TLSPort <= 65535 {
+		return s.TLSPort
+	}
+	return defaultTLSPort
 }
 
 // proxyState 是反向代理配置。

@@ -20,9 +20,9 @@ kore 的 **M2 站点管理插件**（nginx 站点生命周期）。`info.json.de
 | `site.delete` / `delete` | 备份并删除 vhost + 清单 → `nginx -t` → `nginx -s reload`；任一失败恢复删除前状态。 |
 | `site.status` / `status` | 返回 `conf_exists` / `test_passed` / `test_skipped` / `site_dir_state`（`present` / `absent` / `unknown`）/ `site_dir_exists`（兼容布尔，仅 `present` 为 true）/ `site_dir_reason`（unknown 的原因与处置）/ `loaded` / `load_checked` / `reload_skipped` / `managed`。只读，不 reload。 |
 | `site.list` / `list` | 每条带 `exists` / `enabled` / `disabled` / `test_ok` / `test_skipped` / `reloaded` / `reload_skipped` / `test_output` 真实状态；`nginx -t` 与 `nginx -T` 各只跑一次。 |
-| `site.get` / `get` | 完整配置摘要：`root` / `port` / `index` / `ssl` / `rewrite` / `proxy` / `redirects` / `enabled`，以及与 `status` 同口径的 `site_dir_state` / `site_dir_exists` / `site_dir_reason`。只读，不 reload。 |
-| `site.bindSSL` / `bindSSL` | 在 vhost 内写 `listen 443 ssl` + 证书 + TLS1.2+ 套件，默认附 80→443 跳转；`force_https=false` 时 80/443 并存。 |
-| `site.unbindSSL` / `unbindSSL` | 移除整个 SSL 块（含 443 监听与跳转），站点回到纯 HTTP。 |
+| `site.get` / `get` | 完整配置摘要：`root` / `port` / `index` / `ssl`（含 `tls_port`）/ `rewrite` / `proxy` / `redirects` / `enabled`，以及与 `status` 同口径的 `site_dir_state` / `site_dir_exists` / `site_dir_reason`。只读，不 reload。 |
+| `site.bindSSL` / `bindSSL` | 在 vhost 内写 `listen <tls_port> ssl`（默认 443）+ 证书 + TLS1.2+ 套件，默认附 HTTP→TLS 跳转；`force_https=false` 时 HTTP 与 TLS 并存。`tls_port` 取值 1–65535 且不得等于站点 HTTP 端口；省略时已绑定站点保持原端口。 |
+| `site.unbindSSL` / `unbindSSL` | 移除整个 SSL 块（含 TLS 监听与跳转），站点回到纯 HTTP。 |
 | `site.setRewrite` / `setRewrite` | 伪静态模板枚举 `none \| wordpress \| laravel \| thinkphp \| discuz \| nextjs`，整块替换。**PHP 模板（wordpress/laravel/thinkphp/discuz）必须配 PHP-FPM**：站点已有 PHP 直接放行；没有则自动探测并补上（回 `php_auto_enabled=true`）；探测不到 FPM 时回 `E_INVALID` 拒绝，绝不生成「配着 wordpress 却跑不起来」的站。 |
 | `site.getRewrite` / `getRewrite` | 从注释块解析当前模板名（禁用站点同样可读）。 |
 | `site.setProxy` / `setProxy` | 生成 `location /` 反代；`ws=true` 补 WebSocket 升级头；`upstream` 只接受 `http://host:port`。 |
@@ -86,7 +86,9 @@ L2 配置的**唯一事实来源就是 vhost 文件本身**：受管片段用注
   `E_INVALID`（附 nginx 输出），reload 失败回滚并回 `E_UPSTREAM`。
   目标状态与现状字节一致时短路：不写盘、不跑 nginx，回 `changed=false` + `test_skipped`。
 - **SSL**：`cert_path` / `key_path` 必须是规范化绝对路径、字符集 `A-Za-z0-9._/@+-` 且真实存在；
-  TLS 套件固定 TLS1.2+，不接受自定义原始片段。`force_https` 默认 `true`（80 由独立 server 块 301 到 https）。
+  TLS 套件固定 TLS1.2+，不接受自定义原始片段。`force_https` 默认 `true`（HTTP 由独立 server 块 301 到 https）。
+  `tls_port` 默认 443、取值 1–65535、不得与站点 HTTP 端口相同；端口以 vhost 的 `listen <port> ssl` 为唯一事实来源，
+  create / 各类编辑 / `list` 触发的全量重渲染都会先解析再渲染，自定义端口不会被重置回 443。
 - **伪静态**：只给枚举模板，不允许自定义 nginx 片段；`none` 表示默认 `try_files $uri $uri/ =404`。
 - **PHP-FPM（正交块）**：`location ~ \.php$` 块**不是** `location /` 的第四个互斥分支，而是追加在
   content 块之后的独立受管块（`kore-site:php`）。WordPress 这类应用同时需要「`location /` 美化链接」
@@ -203,7 +205,7 @@ KORE_HOST_CONF_DIR=/tmp/kore-site-cnf \
 
 ```bash
 make build   # CGO_ENABLED=0 GOAMD64=v1 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/site .
-make dist    # 产出 dist/site-0.10.1.tar.gz（info.json + bin/site + SHA256SUMS）与同名 .sha256
+make dist    # 产出 dist/site-0.10.2.tar.gz（info.json + bin/site + SHA256SUMS）与同名 .sha256
 make check   # gofmt → go vet → go test -timeout 200s
 ```
 
@@ -247,7 +249,7 @@ L2 反代后端是 `tests/e2e/testdata/backend`（`CGO_ENABLED=0` 静态二进�
 - **行为准则**：[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 - **兼容性**：`protocol: kore.plugin.v1` · `requires_kore: >=0.1.15 <0.2.0` · `lifecycle: resident` · 深度等级 `production`。
 - **验证方式**：本地 `make check` 优先（GitHub CI 只手动触发，Gitea CI 按版本 tag 触发；发布前 `make dist` 连跑两次核对 sha 一致）。
-- **发布产物**：`make dist` → `dist/site-0.10.1.tar.gz` + `.sha256`（位级可复现，连跑两次 sha 相同）。
+- **发布产物**：`make dist` → `dist/site-0.10.2.tar.gz` + `.sha256`（位级可复现，连跑两次 sha 相同）。
 - **相关仓库**：[索引 kore-plugins](https://github.com/kore-pl/kore-plugins) · [协议文档](https://github.com/kore-pl/kore/blob/main/docs/PLUGIN-PROTOCOL.md) · [SDK 指南](https://github.com/kore-pl/kore/blob/main/docs/PLUGIN-SDK.md)
 
 

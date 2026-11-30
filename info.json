@@ -1,7 +1,7 @@
 {
   "id": "site",
   "name": "Nginx 站点管理插件",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "protocol": "kore.plugin.v1",
   "lifecycle": "resident",
   "depth_level": "production",
@@ -113,5 +113,5 @@
     "web",
     "ops"
   ],
-  "size_bytes": 2969481
+  "size_bytes": 2973793
 }

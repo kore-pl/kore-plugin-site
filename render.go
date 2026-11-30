@@ -59,11 +59,15 @@ func renderVHost(st siteState) []byte {
 	return []byte(b.String())
 }
 
-// writeSSLBlock 写出 443 监听、证书与 TLS1.2+ 套件；listen 也放在块内，
+// writeSSLBlock 写出 TLS 监听（默认 443，可配置）、证书与 TLS1.2+ 套件；listen 也放在块内，
 // 这样 unbindSSL 移除整块即彻底还原为纯 HTTP。
+//
+// 端口只来自 sslState.TLSPort（解析自 vhost 的 `listen <port> ssl;`）：create 覆盖、
+// 各类 applyEdit 编辑与 v2 全量重渲染都会先 parse 再 render，因此自定义端口不会被
+// 任何重渲染路径重置回 443。
 func writeSSLBlock(b *strings.Builder, s *sslState) {
 	b.WriteString("    " + beginMarker(blockKeySSL) + "\n")
-	b.WriteString("    listen 443 ssl;\n")
+	b.WriteString("    listen " + itoa(s.tlsPort()) + " ssl;\n")
 	b.WriteString("    ssl_certificate \"" + s.CertPath + "\";\n")
 	b.WriteString("    ssl_certificate_key \"" + s.KeyPath + "\";\n")
 	b.WriteString("    ssl_protocols " + sslProtocols + ";\n")
