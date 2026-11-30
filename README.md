@@ -123,7 +123,7 @@ L2 配置的**唯一事实来源就是 vhost 文件本身**：受管片段用注
 
 ## 权限模型（root actions）
 
-插件降权后以 `kore-site` 用户运行，**自身永远不是 root**。需要 root 的动作（三条 nginx 命令 + 一条受控写 +
+插件降权后以 `kore-site` 用户运行，**自身永远不是 root**。需要 root 的动作（三条 nginx 命令 + 两条受控写 +
 一条受控删除）因此声明为 `root_actions`，由内核执行/分派（ADR-0018 / ADR-0022 / ADR-0052 / ADR-0053，
 `info.json` 与代码常量双向对齐由 `rootactions_test.go` 守护）：
 
@@ -132,7 +132,8 @@ L2 配置的**唯一事实来源就是 vhost 文件本身**：受管片段用注
 | `nginx-test` | `argv: nginx -t` | 配置语法检查 |
 | `nginx-reload` | `argv: nginx -s reload` | 热重载（**不给** `stop`/`quit`：停服等于 DoS） |
 | `nginx-dump` | `argv: nginx -T` | 打印已加载配置并校验（只读，用于读 `/etc/nginx` 下现有 vhost） |
-| `vhost-write` | `file_write{prefix_class: nginx.conf.d}` | 写 `conf.d/kore-site-<domain>.conf`（内核受控写：备份 / 原子替换 / 属主复核 / 审计 / 账本） |
+| `vhost-write` | `file_write{prefix_class: nginx.site.v2.conf.d, content_policy: nginx.vhost.v2}` | 写 `conf.d/kore-site-<domain>.conf`（内核受控写：备份 / 原子替换 / 属主复核 / 审计 / 账本） |
+| `vhost-write-v1` | `file_write{prefix_class: nginx.conf.d, content_policy: nginx.vhost.v1}` | **回退专用**（ADR-0068 §13.3）：升级失败时把旧版（v1 类目/策略、无固定 include）vhost 内容写回同一路径；常规建站只走 `vhost-write` 的 v2 策略，正常业务路径禁止调用本动作 |
 | `vhost-delete` | `file_delete{prefix_class: nginx.conf.d}` | 删同一个片段（内核受控删除：删前强制备份进 `<install>/data/backups`，账本 `purge_op=file.restore`） |
 
 三条 nginx 形状在 `pkg/pluginapi/rootpolicy.go` 的 `nginx` 条目下**都没有 Tail**，因此运行时**追加任何参数都会被内核拒绝**——
