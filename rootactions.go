@@ -16,10 +16,17 @@ const (
 	rootActionNginxReload = "nginx-reload"
 	// rootActionNginxDump 是 `nginx -T`：打印已加载配置并校验（只读，用于读现有 vhost）。
 	rootActionNginxDump = "nginx-dump"
-	// rootActionVHostWrite 是 file_write 受控写（ADR-0052 K4）：把渲染好的 vhost 片段写进
-	// /etc/nginx/conf.d，不执行外部命令。文件名与目录由协议类别 nginx.conf.d 决定，
-	// 插件只提供单层文件名 kore-site-<domain>.conf 与正文。
+	// rootActionVHostWrite 是 file_write 受控写（ADR-0052 K4 / ADR-0068 §3.2）：把渲染好的
+	// vhost 片段写进 /etc/nginx/conf.d，不执行外部命令。0.10.0 起声明为 v2 类目
+	// `nginx.site.v2.conf.d` + 策略 `nginx.vhost.v2`（v1 + 唯一固定 include）。
 	rootActionVHostWrite = "vhost-write"
+	// rootActionVHostWriteLegacy 是**升级失败回退**专用的 v1 受控写（ADR-0068 §13.3）。
+	//
+	// 为什么必须有第二条写动作：内核按**动作声明**的类别/策略校验正文，v1 旧内容
+	// （没有固定 include）无法通过 v2 策略；没有 v1 通道时「回退到旧内容」只能靠
+	// 插件进程直写 conf.d——生产里必然 EACCES，等于无法回退。正常业务路径禁止调用
+	// 本动作，只允许 rollbackV2Upgrade 使用。
+	rootActionVHostWriteLegacy = "vhost-write-v1"
 	// rootActionVHostDelete 是 file_delete 受控删除（ADR-0053）：删 conf.d 里本插件的
 	// vhost 片段。删站/停用不再由插件进程 os.Remove——装 root 后 kore-site 对 conf.d
 	// 没有目录写权限，那条路必然 DAC 失败；删除前内核强制备份进 <install>/data/backups，
@@ -35,5 +42,6 @@ var codeRootActionIDs = []string{
 	rootActionNginxReload,
 	rootActionNginxDump,
 	rootActionVHostWrite,
+	rootActionVHostWriteLegacy,
 	rootActionVHostDelete,
 }

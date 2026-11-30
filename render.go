@@ -2,8 +2,23 @@ package main
 
 import "strings"
 
-// renderVHost 把站点状态整体重渲染成 vhost 片段。无任何 L2 特性时输出与
-// v1 vhostTemplate 逐字节一致，保证老站点不会被无谓改写（幂等编辑的前提）。
+// nginxWAFV2IncludeDirective 是 ADR-0068 §3.2 的 WAF P1 固定 include 行（去掉缩进后的逐字形式）。
+//
+// 契约（每个 server 各恰好一次、位置在 listen/server_name/TLS 之后、root 与任何
+// return/rewrite 之前）见 ADR-0068 §3.2，内核侧唯一实现是
+// `pluginapi.ValidateNginxVHostV2Fragment` + 常量 `pluginapi.NginxWAFP1IncludeDirective`。
+//
+// 为什么本仓仍保留同值常量而不是直接 import：本仓钉的 pluginapi v0.3.0（以及当前
+// 已发布的最高 tag v0.4.0）尚不包含 P1-K2 的导出常量——包含它的内核提交尚未发
+// `pkg/pluginapi` tag（go.mod 属本卡写域之外，不能为它跨仓 replace）。字面量因此
+// 在此保留一份，并由 TestWAFIncludeDirectiveMatchesKernelContract 逐字钉死；
+// SDK 发版后应改为直接引用，删除本常量。
+const nginxWAFV2IncludeDirective = "include /etc/nginx/conf.d/kore-waf-*.inc;"
+
+// renderVHost 把站点状态整体重渲染成 vhost 片段。
+//
+// 生成的每个 server 块（含 force_https 的 80→443 跳转 server）都在固定位置带一行
+// WAF P1 include；除此之外与旧渲染保持逐字节一致，保证老站点升级只多一行、可幂等重渲染。
 func renderVHost(st siteState) []byte {
 	var b strings.Builder
 	b.WriteString("# kore-plugin-site managed vhost for " + st.Domain + "\n")
@@ -20,6 +35,10 @@ func renderVHost(st siteState) []byte {
 	if st.SSL != nil {
 		writeSSLBlock(&b, st.SSL)
 	}
+	// WAF P1 执行面：位置契约见 ADR-0068 §3.2——listen / server_name / TLS 之后、
+	// root 之前，且必须早于本 server 内任何 return / rewrite（rewrite 模块按配置顺序
+	// 执行，位置错了会让跳转 server 短路 WAF）。glob 零匹配时 nginx -t 仍通过。
+	b.WriteString("    " + nginxWAFV2IncludeDirective + "\n")
 	b.WriteString("    root " + st.Root + ";\n")
 	if len(st.Index) > 0 {
 		b.WriteString("    index " + strings.Join(st.Index, " ") + ";\n")
@@ -140,6 +159,9 @@ func writeHTTPRedirectServer(b *strings.Builder, st siteState) {
 	b.WriteString("server {\n")
 	b.WriteString("    listen " + itoa(st.Port) + ";\n")
 	b.WriteString("    server_name " + st.Domain + ";\n")
+	// 跳转 server 同样必须引入执行面，且 include 必须早于 return——
+	// 否则 80→443 的 return 会先短路，WAF 对该 server 完全不执行（ADR-0068 §3.2 第 2 条）。
+	b.WriteString("    " + nginxWAFV2IncludeDirective + "\n")
 	b.WriteString("    return 301 https://$host$request_uri;\n")
 	b.WriteString("}\n")
 	b.WriteString(endMarker(blockKeyHTTPRedirect) + "\n")

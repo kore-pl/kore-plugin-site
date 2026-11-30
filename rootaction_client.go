@@ -144,24 +144,37 @@ func (c *rootActionClient) Call(actionID string) (rootActionOutput, error) {
 
 // vhostWriteRequest 是 file_write 动作的请求体（ADR-0052）：单层文件名 + 正文。
 //
-// 目录不在请求里——它只来自协议类别 nginx.conf.d（pluginapi.FileWritePrefixClasses），
-// 插件自报目录的字段根本不存在，所以这里没有第二条注入面。
+// 目录与内容策略不在请求里——它们只来自动作声明指向的协议类别
+// （pluginapi.FileWritePrefixClasses），插件自报目录/策略的字段根本不存在，
+// 所以这里没有第二条注入面。
 type vhostWriteRequest struct {
 	ActionID string   `json:"action_id"`
 	Args     []string `json:"args"`
 	Content  string   `json:"content"`
 }
 
-// WriteVHost 经内核受控写通道把一个 vhost 片段写到 conf.d。
+// WriteVHost 经内核受控写通道（v2 类目/策略）把一个 vhost 片段写到 conf.d。
 //
 // 不 exec 任何命令：file_write 声明在 info.json 里，内核按声明分派到受控写
 // （备份 / 原子替换 / 属主复核 / 审计 / changes.jsonl 全在内核侧）。
 func (c *rootActionClient) WriteVHost(domain string, content []byte) error {
+	return c.writeVHost(rootActionVHostWrite, domain, content)
+}
+
+// WriteVHostLegacy 是升级失败回退专用的 v1 受控写（`nginx.conf.d` / `nginx.vhost.v1`）。
+// 正常业务路径不得调用；理由见 rootActionVHostWriteLegacy 的注释。
+func (c *rootActionClient) WriteVHostLegacy(domain string, content []byte) error {
+	return c.writeVHost(rootActionVHostWriteLegacy, domain, content)
+}
+
+// writeVHost 是两个写动作的共同实现：动作 id 决定内核使用的类别与内容策略，
+// 请求里只有「单层文件名 + 正文」，没有目录/策略字段。
+func (c *rootActionClient) writeVHost(actionID, domain string, content []byte) error {
 	if len(content) > maxVHostContentBytes {
 		return fmt.Errorf("vhost 正文 %d 字节超过协议硬顶 %d", len(content), maxVHostContentBytes)
 	}
 	if _, err := c.post(vhostWriteRequest{
-		ActionID: rootActionVHostWrite,
+		ActionID: actionID,
 		Args:     []string{vhostFileName(domain)},
 		Content:  string(content),
 	}); err != nil {
@@ -177,6 +190,15 @@ func vhostWriteFuncFromEnv() vhostWriteFunc {
 		return nil
 	}
 	return client.WriteVHost
+}
+
+// vhostWriteLegacyFuncFromEnv 在通道三要素齐备时返回 v1 回退写调用面；缺一返回 nil。
+func vhostWriteLegacyFuncFromEnv() vhostWriteFunc {
+	client := newRootActionClient()
+	if client == nil {
+		return nil
+	}
+	return client.WriteVHostLegacy
 }
 
 // vhostDeleteRequest 是 file_delete 动作的请求体（ADR-0053）：只有 action_id + 单层文件名。

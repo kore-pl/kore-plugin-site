@@ -38,6 +38,12 @@ func (s *siteService) applyEdit(domain string, mutate func(*siteState) *pluginap
 	editMu.Lock()
 	defer editMu.Unlock()
 
+	// 全量 v2 重渲染未收敛（升级/回退失败）时，禁止任何编辑继续写宿主配置：
+	// 此时磁盘可能混有 v1/v2，继续写只会把「半升级态」扩大。只读方法不受影响。
+	if perr := s.store.checkUpgrade(); perr != nil {
+		return applyResult{}, siteState{}, perr
+	}
+
 	path := vhostPath(domain)
 	snap, err := snapshotFile(path)
 	if err != nil {

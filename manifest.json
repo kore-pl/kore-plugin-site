@@ -1,8 +1,8 @@
 {
   "id": "site",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "protocol": "kore.plugin.v1",
-  "requires_kore": ">=0.1.1 <0.2.0",
+  "requires_kore": ">=0.1.15 <0.2.0",
   "capabilities": [
     "system:admin"
   ]

@@ -3,6 +3,43 @@
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 
+## [0.10.0] - 2026-11-30
+
+### 新增
+
+- **WAF P1 固定 include（ADR-0068 §3.2）**：`renderVHost` 在每个 `server {}` 内固定输出
+  一行 `include /etc/nginx/conf.d/kore-waf-*.inc;`——普通站一个 server 一行，
+  `force_https` 的 80→443 跳转 server 也各一行；位置在 `listen` / `server_name` / TLS
+  之后、`root` 之前，且早于该 server 内任何 `return` / `rewrite`。glob 零匹配时
+  `nginx -t` 仍通过，未启用 WAF P1 时零行为变化。
+- **升级后全量重渲染（ADR-0068 §3.2 第 4 条）**：插件首次调用（每个业务方法构造
+  store 时）幂等重渲染全部已管理 vhost（含停用站点在插件目录的 `.disabled` 副本），
+  记录 `total / rewritten / already_current / disabled / server_blocks` 数量；
+  已是 v2 形态时只读盘比对，不写盘、不跑 nginx。
+- **回退通道 `vhost-write-v1`**：升级失败时用 v1 类目/策略把**旧内容**写回
+  （v2 策略不接受没有固定 include 的旧正文）；正常业务路径禁止使用。
+
+### 变更
+
+- **写盘切到 v2 类目/策略**：`root_actions` 的 `vhost-write` 由
+  `nginx.conf.d` / `nginx.vhost.v1` 切到 `nginx.site.v2.conf.d` / `nginx.vhost.v2`；
+  新建与全部 L2 编辑都渲染 v2 形态。
+- **`requires_kore` 提升到 `>=0.1.15 <0.2.0`**：v2 类目/策略由内核 0.1.15 起提供，
+  旧内核会在清单校验阶段 fail-closed（不会静默写入）。
+
+### 修复
+
+- **升级失败不半升级**：重渲染任一步失败（写入失败、`nginx -t` 失败、`nginx -T`
+  覆盖度不足、重载失败）按逆序恢复升级前内容，回退后 `nginx -t` 通过才 reload；
+  回退不完整或无法确认全部 vhost（清单路径漂移、文件缺失/不可读、来历不明）时
+  所有业务入口 fail-closed，错误 detail 用 `migration.reverted / config_valid /
+  verified` 三个字段分开报告，不再用单一「已回滚」混表。
+
+### 说明
+
+- 本仓钉住的 `pluginapi` 版本尚未发布 P1-K2 导出常量（`NginxWAFP1IncludeDirective`），
+  因此 include 行以同值常量落在 `render.go` 并用单测逐字钉死；SDK 发版后改为直接引用。
+
 ## [0.9.0] - 2026-11-29
 
 ### 修复

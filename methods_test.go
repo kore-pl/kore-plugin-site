@@ -156,7 +156,10 @@ func TestVHostCreateWrite(t *testing.T) {
 // TestGeneratedVHostNoDefaultServer 直接把生成的 vhost 内容落盘并做字面 grep，
 // 证明生成文件里连 default_server 这个词都不存在——命令级可复跑的红队 R6 守卫。
 func TestGeneratedVHostNoDefaultServer(t *testing.T) {
-	content := vhostTemplate("literal.example.com", "/var/www/literal.example.com", defaultPort)
+	content := renderVHost(siteState{
+		Domain: "literal.example.com", Root: "/var/www/literal.example.com", Port: defaultPort,
+		Index: []string{"index.html"}, Rewrite: rewriteNone,
+	})
 	path := filepath.Join(t.TempDir(), "generated.conf")
 	if err := os.WriteFile(path, content, 0o600); err != nil {
 		t.Fatal(err)
@@ -184,9 +187,13 @@ func TestVHostCreateIdempotentAndBackup(t *testing.T) {
 	if !r1.Created || r1.BackupPath != "" {
 		t.Fatalf("首次 create 应 created=true、无备份，实际 %+v", r1)
 	}
-	// 手动写入一个可识别的旧内容，再覆盖，验证备份确实留住了旧内容。
+	// 手写一份**合法的 v2 旧内容**（root 不同、已是当前形态，跨过首次调用的幂等
+	// 重渲染），再覆盖，验证备份确实留住了覆盖前的旧内容。
 	path := filepath.Join(dir, "kore-site-shop.example.com.conf")
-	if err := os.WriteFile(path, []byte("OLD-CONTENT\n"), 0o600); err != nil {
+	seededState := parseSiteState("shop.example.com", "")
+	seededState.Root = "/srv/old-shop"
+	seeded := renderVHost(seededState)
+	if err := os.WriteFile(path, seeded, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	second := invoke(t, "site.create", "r-2", params)
@@ -198,8 +205,8 @@ func TestVHostCreateIdempotentAndBackup(t *testing.T) {
 		t.Fatalf("二次 create 应 created=false 且有备份，实际 %+v", r2)
 	}
 	backup, err := os.ReadFile(r2.BackupPath)
-	if err != nil || string(backup) != "OLD-CONTENT\n" {
-		t.Fatalf("备份内容不对: %q err=%v", backup, err)
+	if err != nil || string(backup) != string(seeded) {
+		t.Fatalf("备份内容不是覆盖前的 v2 内容: %q err=%v", backup, err)
 	}
 	// 清单只有一条，conf.d 里 vhost 只有一个（备份不算 vhost）。
 	var m siteManifest

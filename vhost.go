@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pengtang1024/kore/pkg/pluginapi"
@@ -25,11 +28,21 @@ type vhostStore struct {
 	dir string
 	// writer 是 vhost 片段的写通道（ADR-0052 K4）：生产 = 内核受控写 file_write，
 	// 测试 / 本地未接内核时为 nil（回落到同目录原子写，保持单测与开发可用）。
+	// 自 0.10.0 起该通道的声明是 `nginx.site.v2.conf.d` / `nginx.vhost.v2`。
 	writer vhostWriteFunc
+	// legacyWriter 是**升级失败回退**专用的 v1 写通道（`nginx.conf.d` / `nginx.vhost.v1`）。
+	// 内核按动作声明的类别与策略校验正文，所以「旧内容（没有固定 include）」只能经
+	// v1 声明的动作写回；正常路径禁止使用（见 rootActionVHostWriteLegacy）。
+	legacyWriter vhostWriteFunc
 	// deleter 是 vhost 片段的删除通道（ADR-0053）：生产 = 内核受控删除 file_delete，
 	// 测试 / 本地未接内核时为 nil（回落到 os.Remove）。装 root 后插件对 conf.d 没有
 	// 目录写权限，unlink 会 EACCES——所以生产必须走通道，回落只服务本地与单测。
 	deleter vhostDeleteFunc
+	// upgradeErr 是首次调用触发的「全部 vhost 重渲染到 v2」的失败结论。
+	// 非 nil 时所有业务入口 fail-closed：不允许在升级/回退未收敛时继续写宿主配置。
+	upgradeErr *pluginapi.Error
+	// upgradeResult 记录本次升级的数量与三门结果（日志、测试与验收证据）。
+	upgradeResult v2UpgradeResult
 }
 
 // vhostWriteFunc 写一个 vhost 片段；domain 用于生成 kore-site-<domain>.conf 文件名。
@@ -38,7 +51,8 @@ type vhostWriteFunc func(domain string, content []byte) error
 // vhostDeleteFunc 删一个 vhost 片段；domain 用于定位 kore-site-<domain>.conf。
 type vhostDeleteFunc func(domain string) error
 
-// protocolVHostDir 是内核 file_write 类别 nginx.conf.d 的固定目标目录（ADR-0052）。
+// protocolVHostDir 是内核 file_write 类别的固定目标目录（ADR-0052；v2 类目
+// `nginx.site.v2.conf.d` 与旧类目 `nginx.conf.d` 逐字相同，都落在 conf.d）。
 //
 // 受控写请求只带「单层文件名 + 正文」，目录由协议类别决定、插件无权指定；因此
 // **走通道时**读写 / 冲突检查 / 回报路径必须同源指向这里，不能再用可配置的
@@ -48,6 +62,11 @@ const protocolVHostDir = "/etc/nginx/conf.d"
 
 // newVHostStore 用当前配置的 conf.d 目录构造 store。
 // 通道可用时目录固定为协议类别目录（写入目标的唯一真源），保证写入与回报同源。
+//
+// 构造即触发一次幂等的「全部 vhost 重渲染到 v2」：这是插件升级到 0.10.0 后的
+// **首次调用路径**（每个业务方法都会 newSiteService → newVHostStore）。已经全是
+// v2 时只读盘比对、不写盘、不跑 nginx；需要重渲染时才构造命令层并执行
+// 校验/生效性/重载三步。失败结论记在 store.upgradeErr，由各业务入口 fail-closed。
 func newVHostStore() *vhostStore {
 	writer := vhostWriteFuncFromEnv()
 	deleter := vhostDeleteFuncFromEnv()
@@ -55,11 +74,14 @@ func newVHostStore() *vhostStore {
 	if writer != nil || deleter != nil {
 		dir = protocolVHostDir
 	}
-	return &vhostStore{
-		dir:     dir,
-		writer:  writer,
-		deleter: deleter,
+	store := &vhostStore{
+		dir:          dir,
+		writer:       writer,
+		legacyWriter: vhostWriteLegacyFuncFromEnv(),
+		deleter:      deleter,
 	}
+	store.ensureV2Upgrade()
+	return store
 }
 
 // stateDir 返回清单与锁的落盘目录：生产是 KORE_STATE_DIR（插件私有、可写），
@@ -79,10 +101,34 @@ func (s *vhostStore) manifestPath() string {
 	return filepath.Join(s.stateDir(), manifestName)
 }
 
-// writeVHost 通过内核受控写通道落盘；通道不可用（测试/本地开发）时回落到原子写。
+// writeVHost 通过内核受控写通道（v2 类目/策略）落盘；通道不可用（测试/本地开发）时回落到原子写。
 func (s *vhostStore) writeVHost(domain string, content []byte) error {
+	if perr := s.checkUpgrade(); perr != nil {
+		return perr
+	}
+	return s.writeVHostRaw(domain, content)
+}
+
+// writeVHostRaw 是 writeVHost 的无检查版本，只供 store 内部（升级重渲染）使用——
+// 升级路径在写入期间 upgradeErr 尚未定论，不能再被自身的 fail-closed 检查挡住。
+func (s *vhostStore) writeVHostRaw(domain string, content []byte) error {
 	if s.writer != nil {
 		return s.writer(domain, content)
+	}
+	return atomicWrite(vhostPath(domain), content)
+}
+
+// restoreVHost 把旧内容写回 vhost 路径（升级失败回退专用）。
+//
+// 旧内容是 v1 形态（没有固定 include），因此必须走 v1 写通道；把 v1 正文交给
+// v2 策略会被内核拒绝（缺固定 include），那会让回退本身也失败、留下半升级态。
+// 未接内核时（单测/本地）回落原子写。
+func (s *vhostStore) restoreVHost(domain string, content []byte) error {
+	if s.legacyWriter != nil {
+		return s.legacyWriter(domain, content)
+	}
+	if s.writer != nil {
+		return fmt.Errorf("缺少 v1 回退写通道（vhost-write-v1 未声明或内核未装配），无法把旧内容写回 %s", vhostPath(domain))
 	}
 	return atomicWrite(vhostPath(domain), content)
 }
@@ -132,6 +178,9 @@ func (s *vhostStore) ensureDir() error {
 // 锁文件常驻 conf.d（首次写清单时创建，0600），随实例退出由内核释放锁，不做删除，
 // 避免「删除锁文件」与「另一实例 open 同一路径」之间的竞态。
 func (s *vhostStore) withManifestLock(fn func() *pluginapi.Error) *pluginapi.Error {
+	if perr := s.checkUpgrade(); perr != nil {
+		return perr
+	}
 	if err := s.ensureDir(); err != nil {
 		if perr := needRootForConfDir(s.dir, err); perr != nil {
 			return perr
@@ -160,6 +209,14 @@ func (s *vhostStore) withManifestLock(fn func() *pluginapi.Error) *pluginapi.Err
 
 // loadManifest 读清单；不存在返回空清单，损坏则报 E_INTERNAL 不做破坏性覆盖。
 func (s *vhostStore) loadManifest() (siteManifest, *pluginapi.Error) {
+	if perr := s.checkUpgrade(); perr != nil {
+		return siteManifest{}, perr
+	}
+	return s.loadManifestUnlocked()
+}
+
+// loadManifestUnlocked 是 loadManifest 的无检查版本，供升级路径自身读清单。
+func (s *vhostStore) loadManifestUnlocked() (siteManifest, *pluginapi.Error) {
 	b, err := os.ReadFile(s.manifestPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return newSiteManifest(), nil
@@ -290,7 +347,16 @@ func (s *vhostStore) createLocked(p siteParams, php *phpState) (string, string, 
 		return "", "", false, perr
 	}
 	previous, existed := m.Sites[p.Domain]
-	content := vhostTemplate(p.Domain, root, port)
+	// 新建站直接按 v2 形态渲染（含固定 include）：0.10.0 起写盘通道是
+	// `nginx.site.v2.conf.d` / `nginx.vhost.v2`，v1 形态（无 include）会被内核拒绝。
+	// Index 取旧模板的 `index index.html`，其余与 vhostTemplate 逐字节一致。
+	content := renderVHost(siteState{
+		Domain:  p.Domain,
+		Root:    root,
+		Port:    port,
+		Index:   []string{"index.html"},
+		Rewrite: rewriteNone,
+	})
 	if existed && previous == path {
 		// 覆盖已有托管站点时保留 L2 状态（SSL/伪静态/反代/重定向/index）。
 		// root 同理：**没显式写 root 就保留旧根**，绝不因为默认值变化把线上站点根搬走（阶段 C）。
@@ -597,4 +663,352 @@ func stripComments(content []byte) string {
 // internalErr 构造 E_INTERNAL 错误体。
 func internalErr(msg string) *pluginapi.Error {
 	return &pluginapi.Error{Code: pluginapi.E_INTERNAL, Message: msg}
+}
+
+// ============================================================================
+// ADR-0068 §3.2 / §13：把全部已管理 vhost 一次性重渲染到 nginx.vhost.v2
+// ============================================================================
+//
+// 升级语义（不是可选的优化路径）：
+//   1. 旧版本（0.9.0）渲染的 vhost 是 `nginx.vhost.v1` 内容，**没有** WAF P1 执行面的
+//      固定 include；只切 info.json 的类目/策略而不重渲染，会让新写入合法、旧文件
+//      静默不受保护（ADR-0068 §3.2 第 4 条）。
+//   2. 因此每次业务调用构造 store 时都跑一次**幂等**重渲染：已是 v2 形态时只读盘
+//      比对，不写盘、不跑 nginx；有旧内容时才写入，并按「校验 → 生效性/覆盖度 →
+//      重载」三步验证。
+//   3. 任一步失败：把本次写过的文件按**逆序**恢复为升级前内容（v1 写通道），
+//      回退后 `nginx -t` 通过才 reload；不得停留在「一半 v2、一半 v1」的半升级态。
+//   4. 无法确认「全部」时 fail-closed：清单路径漂移、文件缺失/不可读/不是本插件
+//      生成的内容，一律不写盘并让所有业务入口返回错误，而不是猜着继续。
+//
+// 三字段口径（ADR-0068 §3.10）：reverted（回退动作是否完成）、config_valid
+// （回退后 `-t` 是否真的通过）、verified（升级是否被验证通过）分开报告，不合并。
+
+// v2UpgradeResult 是本次全量重渲染的计数与结局。
+type v2UpgradeResult struct {
+	Total          int `json:"total"`
+	Rewritten      int `json:"rewritten"`
+	AlreadyCurrent int `json:"already_current"`
+	Disabled       int `json:"disabled"`
+	// ServerBlocks 是升级后所有**启用中** vhost 的 server 块总数（覆盖度门期望值）。
+	ServerBlocks int  `json:"server_blocks"`
+	TestPassed   bool `json:"test_passed"`
+	Reloaded     bool `json:"reloaded"`
+	// Reverted 表示失败后已把本次写过的文件全部恢复为升级前内容。
+	Reverted bool `json:"reverted"`
+	// ConfigValid 表示最近一次 nginx -t 真的执行且通过（跳过 = false，未知不等于合法）。
+	ConfigValid bool `json:"config_valid"`
+	// Verified 表示重渲染结果经 nginx -t（以及可达时的 -T 覆盖度）验证通过。
+	Verified bool   `json:"verified"`
+	Note     string `json:"note,omitempty"`
+}
+
+// v2UpgradeItem 是一个待重渲染的托管 vhost（启用中的片段或停用备份）。
+type v2UpgradeItem struct {
+	domain   string
+	path     string
+	disabled bool
+	old      []byte
+	next     []byte
+}
+
+// v2UpgradeMu 串行化进程内的首次升级；插件是单会话循环，这里只防测试/并发构造。
+var v2UpgradeMu sync.Mutex
+
+// checkUpgrade 把「升级未收敛」变成所有业务入口的统一 fail-closed。
+func (s *vhostStore) checkUpgrade() *pluginapi.Error {
+	if s.upgradeErr == nil {
+		return nil
+	}
+	clone := *s.upgradeErr
+	return &clone
+}
+
+// ensureV2Upgrade 执行一次幂等升级，并把结论记录在 store 上供业务入口 fail-closed。
+func (s *vhostStore) ensureV2Upgrade() {
+	v2UpgradeMu.Lock()
+	defer v2UpgradeMu.Unlock()
+	m, perr := s.loadManifestUnlocked()
+	if perr != nil {
+		// 清单都读不到时无法判断「全部」，但**不**把这条环境错误固化成 upgradeErr：
+		// 没有写盘、也不该用一个更含糊的错误盖掉具体业务错误（例如 conf.d 不是目录时，
+		// site.create 的「创建 conf.d 目录失败」比「读取清单失败」更可操作）。
+		slog.Default().Warn("site vhost v2 升级因清单不可读而跳过；由具体业务方法报错",
+			"err", perr.Error())
+		return
+	}
+	result, perr := s.runV2UpgradeFromManifest(m)
+	s.upgradeResult, s.upgradeErr = result, perr
+	if perr != nil {
+		// 不清空 upgradeErr：失败是持续状态，必须一直 fail-closed 到问题被修复。
+		slog.Default().Error("site vhost 升级到 nginx.vhost.v2 失败，业务入口已 fail-closed",
+			"total", result.Total, "rewritten", result.Rewritten,
+			"reverted", result.Reverted, "config_valid", result.ConfigValid,
+			"verified", result.Verified, "err", perr.Error())
+		return
+	}
+	if result.Total == 0 {
+		return
+	}
+	// 只有真的发生重渲染才升到 Info：首次调用后每次业务调用都会走一遍幂等比对，
+	// 全量日志会把插件 stderr 刷成噪声（G-19 空闲行为同样要求安静）。
+	if result.Rewritten > 0 {
+		slog.Default().Info("site vhost 已按 nginx.vhost.v2 重渲染",
+			"total", result.Total, "rewritten", result.Rewritten,
+			"already_current", result.AlreadyCurrent, "disabled", result.Disabled,
+			"server_blocks", result.ServerBlocks, "test_passed", result.TestPassed,
+			"reloaded", result.Reloaded, "verified", result.Verified)
+		return
+	}
+	slog.Default().Debug("site vhost 已是 nginx.vhost.v2 形态，跳过重渲染",
+		"total", result.Total, "already_current", result.AlreadyCurrent, "disabled", result.Disabled)
+}
+
+// runV2Upgrade 计算并执行重渲染；任何「无法确认全部」都返回错误且不写盘。
+func (s *vhostStore) runV2Upgrade() (v2UpgradeResult, *pluginapi.Error) {
+	m, perr := s.loadManifestUnlocked()
+	if perr != nil {
+		return v2UpgradeResult{}, perr
+	}
+	return s.runV2UpgradeFromManifest(m)
+}
+
+// runV2UpgradeFromManifest 是 runV2Upgrade 的已读清单版本（首次调用路径先读一次，
+// 避免在升级过程中重复读盘产生不同快照）。
+func (s *vhostStore) runV2UpgradeFromManifest(m siteManifest) (v2UpgradeResult, *pluginapi.Error) {
+	var result v2UpgradeResult
+	result.Total = len(m.Sites)
+	if result.Total == 0 {
+		return result, nil
+	}
+
+	domains := make([]string, 0, len(m.Sites))
+	for domain := range m.Sites {
+		domains = append(domains, domain)
+	}
+	sort.Strings(domains) // 确定性顺序：失败时回退顺序与日志可复现。
+
+	items := make([]v2UpgradeItem, 0, len(domains))
+	for _, domain := range domains {
+		managed := m.Sites[domain]
+		path := vhostPath(domain)
+		// 清单路径必须与当前类别目录推导出的路径一致；不一致说明配置漂移，
+		// 无法确认「重渲染的是不是同一批文件」→ fail-closed（不猜、不覆盖）。
+		if managed != path {
+			return upgradeFailClosed(result,
+				"站点清单路径与当前布局不一致："+managed+"（当前 "+path+"），无法确认全部 vhost")
+		}
+		item := v2UpgradeItem{domain: domain, path: path}
+		live, err := os.ReadFile(path)
+		switch {
+		case err == nil:
+			item.old = live
+		case errors.Is(err, os.ErrNotExist):
+			// 停用站点：内容在插件自有目录的 .disabled 副本里，仍要一并升级，
+			// 否则 enable 时把 v1 内容写回 v2 策略会被内核拒绝。
+			backup, berr := os.ReadFile(s.disabledPath(domain))
+			if berr != nil {
+				if errors.Is(berr, os.ErrNotExist) {
+					return upgradeFailClosed(result,
+						"清单登记的站点既没有启用中的 vhost、也没有停用备份："+domain)
+				}
+				return result, internalErr("读取停用备份失败（" + domain + "）: " + berr.Error())
+			}
+			item.old, item.disabled = backup, true
+		default:
+			return result, internalErr("读取 vhost 失败（" + domain + "）: " + err.Error())
+		}
+		if !isManagedVHostContent(domain, item.old) {
+			return upgradeFailClosed(result,
+				"无法确认 vhost 由本插件生成，拒绝自动重渲染："+path)
+		}
+		item.next = renderVHost(parseSiteState(domain, string(item.old)))
+		if !item.disabled {
+			result.ServerBlocks += countServerBlocks(item.next)
+		}
+		if string(item.next) == string(item.old) {
+			result.AlreadyCurrent++
+		} else {
+			result.Rewritten++
+		}
+		if item.disabled {
+			result.Disabled++
+		}
+		items = append(items, item)
+	}
+	if result.Rewritten == 0 {
+		// 幂等路径：不写盘、不跑 nginx，也不构造命令层。
+		result.Verified = true
+		result.Note = "全部 vhost 已是 nginx.vhost.v2 形态，无需重渲染"
+		return result, nil
+	}
+
+	runner, perr := loadNginxRunner()
+	if perr != nil {
+		// 尚未写任何文件：旧配置原样保留，无需回退动作。
+		result.Reverted = true
+		result.Note = "命令层构造失败，未写盘，旧配置保持不变"
+		return result, perr
+	}
+
+	applied := make([]v2UpgradeItem, 0, result.Rewritten)
+	for _, item := range items {
+		if string(item.next) == string(item.old) {
+			continue
+		}
+		var err error
+		if item.disabled {
+			// 停用副本在插件自有目录，不经内核；仍是原子写。
+			err = atomicWrite(s.disabledPath(item.domain), item.next)
+		} else {
+			err = s.writeVHostRaw(item.domain, item.next)
+		}
+		if err != nil {
+			return s.rollbackV2Upgrade(&result, applied, runner, pluginapi.E_INTERNAL,
+				"写入 vhost 失败（"+item.path+"）: "+err.Error())
+		}
+		applied = append(applied, item)
+	}
+
+	// 门 2：语法。
+	testOutcome := runner.runTest()
+	if testOutcome.ran && testOutcome.err != nil {
+		if perr := needRootCommandErr(testOutcome, "nginx 配置校验"); perr != nil {
+			return s.rollbackV2Upgrade(&result, applied, runner, perr.Code, perr.Message)
+		}
+		return s.rollbackV2Upgrade(&result, applied, runner, pluginapi.E_INVALID,
+			"升级后 nginx 配置校验失败："+describeCommand(testOutcome))
+	}
+	result.TestPassed = testOutcome.ran && testOutcome.err == nil
+	if testOutcome.ran {
+		// 门 3：生效性 + 覆盖度（`nginx -T` 里固定 include 的出现次数必须覆盖全部
+		// 已管理 server 块）。dump 输出为空（例如测试里的假命令）视为不可判定，
+		// 不据此回退；真实 nginx 的 dump 一定非空。
+		dumpOutcome := runner.runDump()
+		if dumpOutcome.ran && dumpOutcome.err == nil && strings.TrimSpace(dumpOutcome.output) != "" {
+			got := countDirectiveLines(dumpOutcome.output, nginxWAFV2IncludeDirective)
+			if got < result.ServerBlocks {
+				return s.rollbackV2Upgrade(&result, applied, runner, pluginapi.E_CONFLICT,
+					fmt.Sprintf("升级后 nginx -T 覆盖度不足：固定 include 出现 %d 次，已管理 server 块 %d 个",
+						got, result.ServerBlocks))
+			}
+		}
+		// 门 4：重载。前三门全绿后才 reload。
+		reloadOutcome := runner.runReload()
+		if reloadOutcome.ran && reloadOutcome.err != nil {
+			if perr := needRootCommandErr(reloadOutcome, "nginx 重载"); perr != nil {
+				return s.rollbackV2Upgrade(&result, applied, runner, perr.Code, perr.Message)
+			}
+			return s.rollbackV2Upgrade(&result, applied, runner, pluginapi.E_UPSTREAM,
+				"升级后 nginx 重载失败："+describeCommand(reloadOutcome))
+		}
+		result.Reloaded = reloadOutcome.ran && reloadOutcome.err == nil
+	}
+	result.ConfigValid = result.TestPassed
+	result.Verified = result.TestPassed
+	if !testOutcome.ran {
+		// mode=off：配置已重渲染但无法验证；不能把「没测」说成「验证通过」。
+		result.Note = "nginx 校验/重载被显式跳过（mode=off 或无可用 nginx）：配置已重渲染但未验证"
+	}
+	return result, nil
+}
+
+// rollbackV2Upgrade 逆序恢复本次写过的文件，并在回退后做 `-t`（通过才 reload）。
+//
+// 失败时不静默：即使回退成功也返回错误（升级未完成，P1 不生效），并把
+// reverted/config_valid/verified 三字段放进 detail 供前端与验收引用。
+func (s *vhostStore) rollbackV2Upgrade(result *v2UpgradeResult, applied []v2UpgradeItem,
+	runner *nginxRunner, code, cause string) (v2UpgradeResult, *pluginapi.Error) {
+	var problems []string
+	rewroteLive := false
+	for index := len(applied) - 1; index >= 0; index-- {
+		item := applied[index]
+		var err error
+		if item.disabled {
+			err = atomicWrite(s.disabledPath(item.domain), item.old)
+		} else {
+			rewroteLive = true
+			err = s.restoreVHost(item.domain, item.old)
+		}
+		if err != nil {
+			problems = append(problems, item.path+": "+err.Error())
+		}
+	}
+	result.Reverted = len(problems) == 0
+	// Rewritten 改报「真正写过的份数」：失败点之后的计划项并未落盘，不能算进已改写。
+	result.Rewritten = len(applied)
+	// 回退后：`nginx -t` 通过才 reload；不通过则保持旧配置、不 reload。
+	if runner != nil && !runner.test.disabled {
+		testOutcome := runner.runTest()
+		result.ConfigValid = testOutcome.ran && testOutcome.err == nil
+		if result.ConfigValid && rewroteLive && !runner.reload.disabled {
+			reloadOutcome := runner.runReload()
+			result.Reloaded = reloadOutcome.ran && reloadOutcome.err == nil
+		}
+	}
+	result.Verified = false
+
+	message := cause
+	hint := "升级到 nginx.vhost.v2 失败，已回退到 v1 类目与旧内容；P1 暂不生效，P0 CC 与既有站点行为不变"
+	switch {
+	case !result.Reverted:
+		message += "；回退未完成：" + strings.Join(problems, "; ")
+		hint = "回退不完整，插件已 fail-closed；请检查内核受控写通道（vhost-write-v1）后重试"
+	case !result.ConfigValid:
+		message += "；回退后 nginx -t 未通过，已保持旧配置且不 reload"
+	}
+	return *result, &pluginapi.Error{Code: code, Message: message, Detail: upgradeDetail(*result, hint)}
+}
+
+// upgradeFailClosed 构造「无法确认全部、拒绝重渲染」的 fail-closed 错误。
+// 所有调用点都在写盘之前（计划阶段），因此 reverted=true 表示无需回退、磁盘未动。
+func upgradeFailClosed(result v2UpgradeResult, message string) (v2UpgradeResult, *pluginapi.Error) {
+	result.Reverted = true
+	return result, &pluginapi.Error{
+		Code:    pluginapi.E_CONFLICT,
+		Message: message,
+		Detail:  upgradeDetail(result, "无法确认全部已管理 vhost；为避免半升级，已拒绝重渲染（未写盘）"),
+	}
+}
+
+// upgradeDetail 把升级结局与可操作提示编码成协议 detail（G-24：显式字段）。
+func upgradeDetail(result v2UpgradeResult, hint string) json.RawMessage {
+	raw, err := json.Marshal(struct {
+		Migration v2UpgradeResult `json:"migration"`
+		Hint      string          `json:"hint"`
+	}{Migration: result, Hint: hint})
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+// isManagedVHostContent 判定内容是否由本插件为该域名生成（首行托管标记 + server 块）。
+// 不满足时升级 fail-closed：不自动重渲染来历不明的文件。
+func isManagedVHostContent(domain string, content []byte) bool {
+	firstLine, _, _ := strings.Cut(string(content), "\n")
+	return strings.TrimSpace(firstLine) == "# kore-plugin-site managed vhost for "+domain &&
+		countServerBlocks(content) > 0
+}
+
+// countServerBlocks 统计内容里的 `server {` 块数（升级覆盖度门的期望值来源）。
+func countServerBlocks(content []byte) int {
+	count := 0
+	for _, line := range strings.Split(string(content), "\n") {
+		if strings.TrimSpace(line) == "server {" {
+			count++
+		}
+	}
+	return count
+}
+
+// countDirectiveLines 统计 `nginx -T` 输出里与给定指令逐字相同的行数。
+func countDirectiveLines(text, directive string) int {
+	count := 0
+	for _, line := range strings.Split(text, "\n") {
+		if strings.TrimSpace(line) == directive {
+			count++
+		}
+	}
+	return count
 }
