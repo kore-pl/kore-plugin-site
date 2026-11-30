@@ -157,7 +157,9 @@ func writeRedirectBlock(b *strings.Builder, r redirectRule) {
 	b.WriteString("    " + endMarker(key) + "\n")
 }
 
-// writeHTTPRedirectServer 写出 80→443 跳转的独立 server 块（force_https 时）。
+// writeHTTPRedirectServer 写出 80→TLS 跳转的独立 server 块（force_https 时）。
+// 跳转目标必须落到实际 TLS 端口：默认 443 保持历史逐字形态（https://$host/...），
+// 自定义端口（如 8443）必须带上 :port，否则浏览器会回到 443——端口配置与跳转脱节。
 func writeHTTPRedirectServer(b *strings.Builder, st siteState) {
 	b.WriteString(beginMarker(blockKeyHTTPRedirect) + "\n")
 	b.WriteString("server {\n")
@@ -166,7 +168,11 @@ func writeHTTPRedirectServer(b *strings.Builder, st siteState) {
 	// 跳转 server 同样必须引入执行面，且 include 必须早于 return——
 	// 否则 80→443 的 return 会先短路，WAF 对该 server 完全不执行（ADR-0068 §3.2 第 2 条）。
 	b.WriteString("    " + nginxWAFV2IncludeDirective + "\n")
-	b.WriteString("    return 301 https://$host$request_uri;\n")
+	target := "https://$host$request_uri"
+	if st.SSL != nil && st.SSL.tlsPort() != defaultTLSPort {
+		target = "https://$host:" + itoa(st.SSL.tlsPort()) + "$request_uri"
+	}
+	b.WriteString("    return 301 " + target + ";\n")
 	b.WriteString("}\n")
 	b.WriteString(endMarker(blockKeyHTTPRedirect) + "\n")
 }

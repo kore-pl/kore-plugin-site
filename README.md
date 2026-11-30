@@ -21,7 +21,7 @@ kore 的 **M2 站点管理插件**（nginx 站点生命周期）。`info.json.de
 | `site.status` / `status` | 返回 `conf_exists` / `test_passed` / `test_skipped` / `site_dir_state`（`present` / `absent` / `unknown`）/ `site_dir_exists`（兼容布尔，仅 `present` 为 true）/ `site_dir_reason`（unknown 的原因与处置）/ `loaded` / `load_checked` / `reload_skipped` / `managed`。只读，不 reload。 |
 | `site.list` / `list` | 每条带 `exists` / `enabled` / `disabled` / `test_ok` / `test_skipped` / `reloaded` / `reload_skipped` / `test_output` 真实状态；`nginx -t` 与 `nginx -T` 各只跑一次。 |
 | `site.get` / `get` | 完整配置摘要：`root` / `port` / `index` / `ssl`（含 `tls_port`）/ `rewrite` / `proxy` / `redirects` / `enabled`，以及与 `status` 同口径的 `site_dir_state` / `site_dir_exists` / `site_dir_reason`。只读，不 reload。 |
-| `site.bindSSL` / `bindSSL` | 在 vhost 内写 `listen <tls_port> ssl`（默认 443）+ 证书 + TLS1.2+ 套件，默认附 HTTP→TLS 跳转；`force_https=false` 时 HTTP 与 TLS 并存。`tls_port` 取值 1–65535 且不得等于站点 HTTP 端口；省略时已绑定站点保持原端口。 |
+| `site.bindSSL` / `bindSSL` | 在 vhost 内写 `listen <tls_port> ssl`（默认 443）+ 证书 + TLS1.2+ 套件，默认附 HTTP→TLS 跳转；`force_https=false` 时 HTTP 与 TLS 并存。`tls_port` 取值 1–65535 且不得等于站点 HTTP 端口；省略时已绑定站点保持原端口。`force_https` 跳转目标使用实际 TLS 端口（默认 443 保持 `https://$host/...` 形态，自定义端口写 `https://$host:<port>/...`）。 |
 | `site.unbindSSL` / `unbindSSL` | 移除整个 SSL 块（含 TLS 监听与跳转），站点回到纯 HTTP。 |
 | `site.setRewrite` / `setRewrite` | 伪静态模板枚举 `none \| wordpress \| laravel \| thinkphp \| discuz \| nextjs`，整块替换。**PHP 模板（wordpress/laravel/thinkphp/discuz）必须配 PHP-FPM**：站点已有 PHP 直接放行；没有则自动探测并补上（回 `php_auto_enabled=true`）；探测不到 FPM 时回 `E_INVALID` 拒绝，绝不生成「配着 wordpress 却跑不起来」的站。 |
 | `site.getRewrite` / `getRewrite` | 从注释块解析当前模板名（禁用站点同样可读）。 |
@@ -88,7 +88,8 @@ L2 配置的**唯一事实来源就是 vhost 文件本身**：受管片段用注
 - **SSL**：`cert_path` / `key_path` 必须是规范化绝对路径、字符集 `A-Za-z0-9._/@+-` 且真实存在；
   TLS 套件固定 TLS1.2+，不接受自定义原始片段。`force_https` 默认 `true`（HTTP 由独立 server 块 301 到 https）。
   `tls_port` 默认 443、取值 1–65535、不得与站点 HTTP 端口相同；端口以 vhost 的 `listen <port> ssl` 为唯一事实来源，
-  create / 各类编辑 / `list` 触发的全量重渲染都会先解析再渲染，自定义端口不会被重置回 443。
+  create / 各类编辑 / `list` 触发的全量重渲染都会先解析再渲染，自定义端口不会被重置回 443；
+  `force_https` 的 301 目标带实际端口（非 443 时），避免跳回未监听的 443。
 - **伪静态**：只给枚举模板，不允许自定义 nginx 片段；`none` 表示默认 `try_files $uri $uri/ =404`。
 - **PHP-FPM（正交块）**：`location ~ \.php$` 块**不是** `location /` 的第四个互斥分支，而是追加在
   content 块之后的独立受管块（`kore-site:php`）。WordPress 这类应用同时需要「`location /` 美化链接」

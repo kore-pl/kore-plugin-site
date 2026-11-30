@@ -13,6 +13,8 @@
   的站点用 `443`。端口以 vhost 的 `listen <port> ssl` 为唯一事实来源——create 覆盖、
   各类 `applyEdit` 编辑与 `list` 触发的 v2 全量重渲染都走「解析 → 改状态 → 整体重渲染」，
   自定义端口不会被任何重渲染路径覆盖回 443。
+  `force_https` 的 80→TLS 跳转目标同步使用实际端口：默认 443 保持 `https://$host$request_uri`
+  逐字兼容，自定义端口写 `https://$host:<port>$request_uri`，不再跳回未监听的 443。
 - **`site.get` 的 `ssl` 子视图新增 `tls_port`**：回读实际生效的 TLS 监听端口（旧 vhost
   无该信息时为 `443`）。
 
@@ -30,7 +32,8 @@
 - 新增 `l2_tlsport_test.go`：默认 443、8443 渲染、省略参数保留既有端口、
   `site.setIndex` / `site.create` / `site.list`（含 v1→v2 升级重渲染）后仍为 8443、
   非法端口（0/负数/越界）拒绝、HTTP 端口冲突拒绝、渲染片段通过 `nginx.vhost.v2`
-  等价策略校验（v1 全量 + 每 server 一条固定 include）、特权端口权限错误文案。
+  等价策略校验（v1 全量 + 每 server 一条固定 include）、特权端口权限错误文案、
+  `force_https` 跳转目标随自定义端口（8443）变化且默认 443 逐字不变。
 
 ## [0.10.1] - 2026-12-01
 

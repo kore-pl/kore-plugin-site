@@ -98,6 +98,27 @@ func TestBindSSLOmittedTLSPortKeepsExisting(t *testing.T) {
 	mustNotContain(t, content, "listen 443 ssl;")
 }
 
+// TestForceHTTPSRedirectTargetsCustomTLSPort 断言 80→TLS 跳转落到实际端口：
+// 默认 443 保持历史逐字目标（无 :port），自定义端口必须带 :port，否则跳转到 443。
+func TestForceHTTPSRedirectTargetsCustomTLSPort(t *testing.T) {
+	dir := useTempConfDir(t)
+	cert := fakeCertFile(t, dir, "redirect.crt")
+	key := fakeCertFile(t, dir, "redirect.key")
+
+	defaultDomain := "redirect443.example.com"
+	defaultPath, _ := createTestSite(t, dir, defaultDomain)
+	bindSSLWith(t, defaultDomain, cert, key, nil)
+	mustContain(t, readVHost(t, defaultPath), "return 301 https://$host$request_uri;")
+
+	customDomain := "redirect8443.example.com"
+	customPath, _ := createTestSite(t, dir, customDomain)
+	bindSSLWith(t, customDomain, cert, key, map[string]any{"tls_port": 8443})
+	mustContain(t, readVHost(t, customPath),
+		"listen 8443 ssl;",
+		"return 301 https://$host:8443$request_uri;")
+	mustNotContain(t, readVHost(t, customPath), "return 301 https://$host$request_uri;")
+}
+
 // TestTLSPortSurvivesAllRerenderPaths 覆盖 create / edit / list 三条重渲染路径。
 func TestTLSPortSurvivesAllRerenderPaths(t *testing.T) {
 	dir := useTempConfDir(t)
