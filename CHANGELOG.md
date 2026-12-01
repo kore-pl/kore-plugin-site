@@ -25,6 +25,15 @@
   钉死；kore 侧再用内核自己的 `pluginapi.ValidateNginxVHostV2Fragment` 校验同一批
   fixture（正向），并把旧 include 方案与危险规则作为反例。
 
+### 测试
+
+- **真 nginx E2E 改为验证内联落点**：`tests/e2e/site_rewrite_e2e_test.go` 在隔离的
+  `nginx:alpine` 容器（独立端口 18891、宿主目录按原路径挂载）上跑
+  create → `curl` 基线 → `site.rewrite.set` → `curl /old-path/` 得 301、
+  `curl /news/x` 命中被 rewrite 的真实文件 200 → 危险规则被拒且站点不受影响 →
+  `site.rewrite.remove` → `curl` 恢复 404 且 vhost 逐字节回到建站形态。
+  0.11.1 起断言只看 vhost 内联受管块，不再检查 `.inc` 旁路；docker 不可用时整体 skip。
+
 
 ## [0.11.0] - 2026-12-01
 
