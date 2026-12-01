@@ -2,13 +2,9 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"github.com/pengtang1024/kore/pkg/pluginapi"
@@ -20,19 +16,18 @@ import (
 // 为什么需要它：v1 的 site.setRewrite 只接受固定模板枚举（wordpress/thinkphp/…），
 // 迁移过来的站点几乎都带手写 rewrite 规则，竞品 BT / 1Panel 都提供「自定义伪静态」。
 //
-// 两层落点（刻意分开）：
-//  1. **受控产物**：`<plugin-data>/rewrite.d/kore-site-<domain>.rewrite.inc`
-//     类目名 nginx.site.rewrite.d（目录/后缀/权限/上限在本文件定义一次），
-//     供迁移、导出与「将来改成 include 生效」复用；
-//  2. **生效面**：vhost 内联成受管块 `# >>> kore-site:rewrite-custom >>>`，
-//     位置在固定 WAF include 之后、root 之前 —— 即早于本 server 内任何
-//     return / rewrite（nginx 的 rewrite 模块按配置顺序执行），且不与 WAF include 冲突。
+// **唯一落点：vhost 内联受管块** `# >>> kore-site:rewrite-custom >>>`，位置在固定
+// WAF include 之后、root 之前 —— 即早于本 server 内任何 return / rewrite（nginx 的
+// rewrite 模块按配置顺序执行），且不与 WAF include 冲突。
 //
-// 为什么生效面不是 `include`：内核内容策略 nginx.vhost.v2 只剥离**唯一固定**的
-// `include /etc/nginx/conf.d/kore-waf-*.inc;`，其余 include 一律交 v1 的
-// 「无条件拒绝 include」拒掉（kore/pkg/pluginapi/nginxconf.go:96 /
-// nginxconf_v2.go 的 isNginxWAFP1FixedInclude 分支）。内核侧接线方案与补丁文本见
-// .agents/verify/site-rewrite.md §残余/接线，本仓不跨仓改内核策略。
+// 为什么不是 `.inc` + `include`（0.11.1 起已删除该方案）：内核内容策略 nginx.vhost.v2
+// 只剥离**唯一固定**的 `include /etc/nginx/conf.d/kore-waf-*.inc;`，其余 include 一律
+// 交 v1 的「无条件拒绝 include」拒掉（kore/pkg/pluginapi/nginxconf.go:96 /
+// nginxconf_v2.go 的 isNginxWAFP1FixedInclude 分支）。旧版仍会写
+// `<plugin-data>/rewrite.d/kore-site-<domain>.rewrite.inc`，但那个文件**从未被任何
+// include 引用**——规则真正生效靠的一直是 vhost 内联块，`.inc` 只是没人读的旁路产物，
+// 还额外拖出一套「两处落点、失败一起回滚」的事务复杂度。因此 0.11.1 把它整体删除：
+// 现在只有一处落点、一处回滚（vhost 备份），不会再出现「.inc 写了但没生效」的错觉。
 //
 // 校验口径：白名单只放行 location / if / rewrite / return / try_files，上下文与
 // 内核 nginx.vhost.v1/v2 逐条对齐（rewrite 只在 location/if、return 只在
@@ -40,160 +35,14 @@ import (
 // 「过本校验 ⇒ 过内核策略」：插件先给可读错误，内核仍是最终闸门，nginx -t 是第四道门。
 
 const (
-	// rewriteIncClass 是受控写类目名（与内核 FileWritePrefixClasses 同命名口径：
-	// <上下文>.<用途>.d）。本仓自有目录可写，因此类目在这里实现，不经内核 root_action。
-	rewriteIncClass = "nginx.site.rewrite.d"
-	// rewriteIncDirName 是类目目录名（相对插件私有状态目录）。
-	rewriteIncDirName = "rewrite.d"
-	// rewriteIncSuffix 是类目强制后缀：`.inc` 刻意不是 `.conf`——
-	// conf.d 的 http include 只匹配 `*.conf`，`.inc` 不会被误加载到 http 上下文。
-	rewriteIncSuffix = ".inc"
-	// rewriteIncMaxBytes 是类目正文上限（协议硬顶 256 KiB 的自我收紧；32 KiB 足够
+	// rewriteMaxBytes 是伪静态正文上限（协议硬顶 256 KiB 的自我收紧；32 KiB 足够
 	// 覆盖 BT/1Panel 迁移过来的最长规则集，同时给内核 MaxDirectives 留足余量）。
-	rewriteIncMaxBytes = 32 << 10
+	rewriteMaxBytes = 32 << 10
 	// rewriteMaxLines 是行数上限（防御解析成本；100 行 > 实测最长迁移规则集）。
 	rewriteMaxLines = 100
 	// rewriteMaxLineRunes 是单行字符上限（正则再长也不该超过这个量级）。
 	rewriteMaxLineRunes = 512
 )
-
-// rewriteIncMode 是 .inc 落盘权限：0640（属主插件、组内可读）。
-// 不用 0644 的理由：该文件可能含内网路径/上游端口，能被「将来改成 include」前
-// 不应给所有人读；也不改协议受控写的 0644 口径——那是宿主 conf.d 类目的事。
-const rewriteIncMode os.FileMode = 0o640
-
-// rewriteIncDirMode 是类目目录权限。
-const rewriteIncDirMode os.FileMode = 0o750
-
-// rewriteIncMu 串行化 .inc 与 vhost 的「先写产物、再改生效面、失败一起回滚」。
-//
-// 加锁顺序固定为 rewriteIncMu → editMu（applyEdit 内部自己拿 editMu），
-// 反向不存在：applyEdit 内部不碰 .inc，因此不会死锁。
-var rewriteIncMu sync.Mutex
-
-// rewriteIncFileName 返回类目下的文件名（单层、带域名、带类目后缀）。
-func rewriteIncFileName(domain string) string {
-	return "kore-site-" + domain + rewriteIncSuffix
-}
-
-// rewriteIncPath 返回类目内落盘路径（目录由类目固定，domain 已过 validateDomain）。
-func rewriteIncPath(stateDir, domain string) string {
-	return filepath.Join(stateDir, rewriteIncDirName, rewriteIncFileName(domain))
-}
-
-// rewriteIncHeader 是 .inc 的固定头注释：说明类目、域名与「手改会被覆盖」。
-func rewriteIncHeader(domain string) string {
-	return "# kore-site 自定义伪静态（class: " + rewriteIncClass + "）\n" +
-		"# domain: " + domain + " · 由 site.rewrite.set 生成；手改会在下次 set/remove 时整体覆盖\n"
-}
-
-// writeRewriteInc 以类目权限原子写 .inc；调用方负责持 rewriteIncMu 与失败回滚。
-func writeRewriteInc(path, domain string, lines []string) error {
-	if err := os.MkdirAll(filepath.Dir(path), rewriteIncDirMode); err != nil {
-		return fmt.Errorf("建类目目录: %w", err)
-	}
-	body := rewriteIncHeader(domain) + strings.Join(lines, "\n")
-	if len(lines) > 0 {
-		body += "\n"
-	}
-	if len(body) > rewriteIncMaxBytes {
-		return fmt.Errorf("类目正文 %d 字节超过上限 %d", len(body), rewriteIncMaxBytes)
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".kore-site-rewrite-*.tmp")
-	if err != nil {
-		return fmt.Errorf("创建临时文件: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if err := tmp.Chmod(rewriteIncMode); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return fmt.Errorf("设置权限: %w", err)
-	}
-	if _, err := tmp.WriteString(body); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return fmt.Errorf("写临时文件: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return fmt.Errorf("同步临时文件: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return fmt.Errorf("关闭临时文件: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		cleanup()
-		return fmt.Errorf("原子替换 %s: %w", path, err)
-	}
-	return nil
-}
-
-// incSnapshot 是 .inc 的改动前快照（失败时据此恢复原文或删除新建文件）。
-type incSnapshot struct {
-	path    string
-	data    []byte
-	existed bool
-}
-
-// snapshotRewriteInc 读取 .inc 现状；不存在不算错误（快照记 exists=false）。
-func snapshotRewriteInc(path string) (incSnapshot, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return incSnapshot{path: path}, nil
-	}
-	if err != nil {
-		return incSnapshot{}, err
-	}
-	return incSnapshot{path: path, data: data, existed: true}, nil
-}
-
-// restore 把 .inc 恢复成快照状态：原来存在则写回原字节，原来不存在则删除。
-func (s incSnapshot) restore() error {
-	if !s.existed {
-		if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
-	}
-	return writeRewriteIncRaw(s.path, s.data)
-}
-
-// writeRewriteIncRaw 按类目权限原子写原始字节（恢复旧内容用，不再套头注释）。
-func writeRewriteIncRaw(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".kore-site-rewrite-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if err := tmp.Chmod(rewriteIncMode); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		cleanup()
-		return err
-	}
-	return nil
-}
 
 // ---- 校验：白名单 + 上下文 + 参数形状 + 危险面 ----
 
@@ -285,8 +134,8 @@ func validateCustomRewrite(text string) ([]string, *pluginapi.Error) {
 	if !utf8.ValidString(text) {
 		return nil, invalidParam("rewrite 文本必须是合法 UTF-8")
 	}
-	if len(text) > rewriteIncMaxBytes {
-		return nil, invalidParam(fmt.Sprintf("rewrite 文本 %d 字节超过上限 %d 字节", len(text), rewriteIncMaxBytes))
+	if len(text) > rewriteMaxBytes {
+		return nil, invalidParam(fmt.Sprintf("rewrite 文本 %d 字节超过上限 %d 字节", len(text), rewriteMaxBytes))
 	}
 	rawLines := strings.Split(text, "\n")
 	if len(rawLines) > rewriteMaxLines {
@@ -583,8 +432,15 @@ func validateTryFilesArgs(args []string, lineNo int) *pluginapi.Error {
 	return nil
 }
 
-// tokenizeCustomRewriteLine 把一行切成 token：`;` `{` `}` 在 token 起始处是独立 token，
-// 出现在 token 中间时按 nginx 语义算作 token 的一部分（正则量词 `{2,3}` 靠这条存活）。
+// tokenizeCustomRewriteLine 把一行切成 token：`;` `{` `}` 在 token 起始处是独立 token。
+//
+// **与内核 tokenizer 同口径**（kore/pkg/pluginapi/nginxconf.go tokenizeNginx）：
+// 内核在词法层就有三条硬规则，插件必须在写入前同样拒绝，否则会出现
+// 「过插件校验 ⇒ 过不了内核校验 / nginx -t」的假通过面（task-190 校验对齐）：
+//  1. `#` 只允许在 token 起点（注释必须独占行尾）；出现在 token 中间内核直接报错；
+//  2. 引号只能出现在 token 起点；未加引号的 token 里出现引号内核直接报错；
+//  3. `${name}` 复合变量内核不支持；`{` / `}` 在 token 中间会被内核当块边界切碎
+//     （正则量词 `{2,3}` 因此不可用——nginx 本身也要求引号）。
 func tokenizeCustomRewriteLine(line string, lineNo int) ([]string, *pluginapi.Error) {
 	var (
 		tokens  []string
@@ -598,7 +454,9 @@ func tokenizeCustomRewriteLine(line string, lineNo int) ([]string, *pluginapi.Er
 		tokens = append(tokens, current.String())
 		current.Reset()
 	}
-	for _, r := range line {
+	runes := []rune(line)
+	for index := 0; index < len(runes); index++ {
+		r := runes[index]
 		if quote != 0 {
 			if r == quote {
 				quote = 0
@@ -609,14 +467,19 @@ func tokenizeCustomRewriteLine(line string, lineNo int) ([]string, *pluginapi.Er
 		}
 		switch r {
 		case '"', '\'':
+			if current.Len() > 0 {
+				return nil, invalidParam(fmt.Sprintf(
+					"第 %d 行：未加引号的 token 中出现引号（nginx 内核解析会直接报错，请把整个参数加引号）", lineNo))
+			}
 			quote = r
 		case '#':
-			// 注释只从 token 起始处开始（`#` 出现在 token 内按普通字符处理）。
+			// 注释只从 token 起始处开始（`#` 出现在 token 内时 nginx 内核报错）。
 			if current.Len() == 0 {
 				flush()
 				return tokens, nil
 			}
-			current.WriteRune(r)
+			return nil, invalidParam(fmt.Sprintf(
+				"第 %d 行：# 只能出现在 token 起点（注释必须独占一行；URI 里的 # 需加引号）", lineNo))
 		case ' ', '\t':
 			flush()
 		case ';':
@@ -624,11 +487,19 @@ func tokenizeCustomRewriteLine(line string, lineNo int) ([]string, *pluginapi.Er
 			flush()
 			tokens = append(tokens, ";")
 		case '{', '}':
-			// `{` / `}` 只在 token 起始处是独立 token（块起始/结束）；
-			// 出现在 token 中间时按 nginx 语义算 token 的一部分（正则量词 `{2,3}` 靠这条存活）。
+			// `{` / `}` 只在 token 起始处是独立 token（块起始/结束）。
+			// 出现在 token 中间时内核 tokenizer 会把它当块边界，必须在这里先拒。
 			if current.Len() == 0 {
 				tokens = append(tokens, string(r))
 				continue
+			}
+			return nil, invalidParam(fmt.Sprintf(
+				"第 %d 行：块符号 %q 不能出现在 token 中间（正则量词 {2,3} 请改写；nginx 内核解析同样不接受）",
+				lineNo, string(r)))
+		case '$':
+			if index+1 < len(runes) && runes[index+1] == '{' {
+				return nil, invalidParam(fmt.Sprintf(
+					"第 %d 行：不支持 ${} 复合变量写法（nginx 内核解析不支持，请用 $name）", lineNo))
 			}
 			current.WriteRune(r)
 		default:
@@ -675,18 +546,8 @@ type customRewriteParams struct {
 	Text   string `json:"text"`
 }
 
-// customRewriteIncInfo 是三个方法共用的 .inc 落点信息。
-type customRewriteIncInfo struct {
-	IncPath  string `json:"inc_path"`
-	IncClass string `json:"inc_class"`
-	// Included=false 表示生效面是 vhost 受管块内联，.inc 是受控产物（迁移/导出），
-	// 不是 include 目标——前端据此说明「为什么 vhost 里看不到 include 行」。
-	Included bool `json:"included"`
-}
-
 // customRewriteGetResult 是 site.rewrite.get 结果。
 type customRewriteGetResult struct {
-	customRewriteIncInfo
 	Domain       string `json:"domain"`
 	VHostPath    string `json:"vhost_path"`
 	Text         string `json:"text"`
@@ -700,21 +561,23 @@ type customRewriteGetResult struct {
 // customRewriteSetResult 是 site.rewrite.set 结果。
 type customRewriteSetResult struct {
 	applyResult
-	customRewriteIncInfo
-	Lines        int  `json:"lines"`
-	Bytes        int  `json:"bytes"`
-	RootLocation bool `json:"root_location"`
-	ProxyCleared bool `json:"proxy_cleared"`
+	VHostPath    string `json:"vhost_path"`
+	Lines        int    `json:"lines"`
+	Bytes        int    `json:"bytes"`
+	RootLocation bool   `json:"root_location"`
+	ProxyCleared bool   `json:"proxy_cleared"`
 }
 
 // customRewriteRemoveResult 是 site.rewrite.remove 结果。
 type customRewriteRemoveResult struct {
 	applyResult
-	customRewriteIncInfo
 	Removed bool `json:"removed"`
 }
 
-// setCustomRewriteHandler 写入自定义伪静态：受控 .inc → vhost 重渲染 → 四道门 → 失败一起回滚。
+// setCustomRewriteHandler 写入自定义伪静态：vhost 重渲染 → 四道门 → 失败整体回滚。
+//
+// 只有一处落点（vhost 受管块），所以回滚也只有一处（applyEditWith 内的 vhost 备份）：
+// 不存在「规则写了、生效面没写」或反过来的半完成态。
 func setCustomRewriteHandler(svc *siteService, raw json.RawMessage) (any, *pluginapi.Error) {
 	p, perr := decodeParams[customRewriteParams](raw)
 	if perr != nil {
@@ -731,17 +594,6 @@ func setCustomRewriteHandler(svc *siteService, raw json.RawMessage) (any, *plugi
 		return nil, invalidParam("rewrite 文本为空：清空请用 site.rewrite.remove")
 	}
 	rootLocation := hasCustomRootLocation(lines)
-	incPath := rewriteIncPath(svc.store.stateDir(), p.Domain)
-
-	rewriteIncMu.Lock()
-	defer rewriteIncMu.Unlock()
-	prevInc, err := snapshotRewriteInc(incPath)
-	if err != nil {
-		return nil, internalErr("读取伪静态 .inc 失败: " + err.Error())
-	}
-	if err := writeRewriteInc(incPath, p.Domain, lines); err != nil {
-		return nil, internalErr("写伪静态 .inc 失败: " + err.Error())
-	}
 
 	var proxyCleared bool
 	res, _, perr := svc.applyEditWith(p.Domain, func(st *siteState) *pluginapi.Error {
@@ -757,17 +609,11 @@ func setCustomRewriteHandler(svc *siteService, raw json.RawMessage) (any, *plugi
 		return nil
 	}, func() *pluginapi.Error { return verifyCustomRewriteLoaded(svc.runner, p.Domain) })
 	if perr != nil {
-		if rbErr := prevInc.restore(); rbErr != nil {
-			return nil, internalErr(fmt.Sprintf(
-				"vhost 应用失败且回滚 .inc 失败: %v（原始错误: %s/%s）", rbErr, perr.Code, perr.Message))
-		}
 		return nil, perr
 	}
 	return customRewriteSetResult{
-		applyResult: res,
-		customRewriteIncInfo: customRewriteIncInfo{
-			IncPath: incPath, IncClass: rewriteIncClass, Included: false,
-		},
+		applyResult:  res,
+		VHostPath:    vhostPath(p.Domain),
 		Lines:        len(lines),
 		Bytes:        len(strings.Join(lines, "\n")),
 		RootLocation: rootLocation,
@@ -790,11 +636,6 @@ func getCustomRewriteHandler(svc *siteService, raw json.RawMessage) (any, *plugi
 	}
 	text := strings.Join(st.RewriteCustom, "\n")
 	return customRewriteGetResult{
-		customRewriteIncInfo: customRewriteIncInfo{
-			IncPath:  rewriteIncPath(svc.store.stateDir(), p.Domain),
-			IncClass: rewriteIncClass,
-			Included: false,
-		},
 		Domain:       p.Domain,
 		VHostPath:    vhostPath(p.Domain),
 		Text:         text,
@@ -834,7 +675,10 @@ func verifyCustomRewriteLoaded(runner *nginxRunner, domain string) *pluginapi.Er
 	return nil
 }
 
-// removeCustomRewriteHandler 清空自定义伪静态：删 .inc + 去掉 vhost 受管块，失败一起回滚。
+// removeCustomRewriteHandler 清空自定义伪静态：去掉 vhost 受管块（失败回滚由 applyEdit 保证）。
+//
+// 幂等：本来就没有自定义规则时，重渲染结果与改动前逐字节相同，applyEdit 走短路，
+// 不跑 nginx、不改文件。
 func removeCustomRewriteHandler(svc *siteService, raw json.RawMessage) (any, *pluginapi.Error) {
 	p, perr := decodeParams[siteDomainParams](raw)
 	if perr != nil {
@@ -843,14 +687,7 @@ func removeCustomRewriteHandler(svc *siteService, raw json.RawMessage) (any, *pl
 	if perr := validateDomain(p.Domain); perr != nil {
 		return nil, perr
 	}
-	incPath := rewriteIncPath(svc.store.stateDir(), p.Domain)
-	rewriteIncMu.Lock()
-	defer rewriteIncMu.Unlock()
-	prevInc, err := snapshotRewriteInc(incPath)
-	if err != nil {
-		return nil, internalErr("读取伪静态 .inc 失败: " + err.Error())
-	}
-	removed := prevInc.existed
+	var removed bool
 	res, _, perr := svc.applyEdit(p.Domain, func(st *siteState) *pluginapi.Error {
 		if len(st.RewriteCustom) > 0 {
 			removed = true
@@ -861,15 +698,8 @@ func removeCustomRewriteHandler(svc *siteService, raw json.RawMessage) (any, *pl
 	if perr != nil {
 		return nil, perr
 	}
-	if err := os.Remove(incPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, internalErr(fmt.Sprintf(
-			"vhost 已清空但删除伪静态 .inc 失败（下次 set 会覆盖）: %v", err))
-	}
 	return customRewriteRemoveResult{
 		applyResult: res,
-		customRewriteIncInfo: customRewriteIncInfo{
-			IncPath: incPath, IncClass: rewriteIncClass, Included: false,
-		},
-		Removed: removed,
+		Removed:     removed,
 	}, nil
 }

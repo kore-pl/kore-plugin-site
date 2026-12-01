@@ -94,8 +94,8 @@ func TestDockerNginxCustomRewrite(t *testing.T) {
 	if got := readText(t, vhostPath); got != created {
 		t.Fatalf("被拒的写入不得改动 vhost")
 	}
-	if inc, err := os.ReadFile(filepath.Join(stateDir, "rewrite.d", "kore-site-"+rwDomain+".rewrite.inc")); err == nil {
-		t.Fatalf("被拒的写入不得落 .inc：%s", inc)
+	if _, err := os.Stat(filepath.Join(stateDir, "rewrite.d")); !os.IsNotExist(err) {
+		t.Fatalf("被拒的写入不得落 rewrite.d/.inc（err=%v）", err)
 	}
 
 	// --- set：重写必须真的生效 ---
@@ -104,13 +104,11 @@ func TestDockerNginxCustomRewrite(t *testing.T) {
 		t.Fatalf("site.rewrite.set 失败: %s/%s", setResp.Error.Code, setResp.Error.Message)
 	}
 	var setResult struct {
-		Changed    bool   `json:"changed"`
-		Applied    bool   `json:"applied"`
-		TestPassed bool   `json:"test_passed"`
-		Reloaded   bool   `json:"reloaded"`
-		IncPath    string `json:"inc_path"`
-		IncClass   string `json:"inc_class"`
-		Lines      int    `json:"lines"`
+		Changed    bool `json:"changed"`
+		Applied    bool `json:"applied"`
+		TestPassed bool `json:"test_passed"`
+		Reloaded   bool `json:"reloaded"`
+		Lines      int  `json:"lines"`
 	}
 	if err := json.Unmarshal(setResp.Result, &setResult); err != nil {
 		t.Fatalf("解析 set 结果: %v", err)
@@ -118,12 +116,11 @@ func TestDockerNginxCustomRewrite(t *testing.T) {
 	if !setResult.Changed || !setResult.Applied || !setResult.TestPassed || !setResult.Reloaded {
 		t.Fatalf("set 未真的生效: %+v", setResult)
 	}
-	if setResult.IncClass != "nginx.site.rewrite.d" || setResult.Lines == 0 {
-		t.Fatalf("类目/行数不对: %+v", setResult)
+	if setResult.Lines == 0 {
+		t.Fatalf("行数不对: %+v", setResult)
 	}
-	t.Logf("set: changed=%v applied=%v test=%v reload=%v class=%s lines=%d inc=%s",
-		setResult.Changed, setResult.Applied, setResult.TestPassed, setResult.Reloaded,
-		setResult.IncClass, setResult.Lines, setResult.IncPath)
+	t.Logf("set: changed=%v applied=%v test=%v reload=%v lines=%d（内联进 vhost）",
+		setResult.Changed, setResult.Applied, setResult.TestPassed, setResult.Reloaded, setResult.Lines)
 
 	// 精确跳转：301 + Location。
 	code, header, _ := waitRW(t, "/old-path/", func(c int, h http.Header, _ string) bool {
@@ -152,20 +149,21 @@ func TestDockerNginxCustomRewrite(t *testing.T) {
 	if !(wafAt >= 0 && blockAt > wafAt && rootAt > blockAt) {
 		t.Fatalf("受管块位置契约不满足（waf=%d block=%d root=%d）:\n%s", wafAt, blockAt, rootAt, content)
 	}
-	incBytes, err := os.ReadFile(setResult.IncPath)
-	if err != nil {
-		t.Fatalf("读取 .inc(%s) 失败: %v", setResult.IncPath, err)
+	// 0.11.1 起不再有 .inc 旁路产物：唯一落点就是上面这段 vhost 内联块。
+	if _, err := os.Stat(filepath.Join(stateDir, "rewrite.d")); !os.IsNotExist(err) {
+		t.Fatalf("不得再生成 rewrite.d/.inc（err=%v）", err)
 	}
-	if !strings.Contains(string(incBytes), "class: nginx.site.rewrite.d") {
-		t.Fatalf(".inc 缺少类目头: %q", string(incBytes))
-	}
-	// 四道门第三道：nginx -T 里必须看到受管块标记（否则「写对了但没上」）。
+	// 四道门第三道：nginx -T 里必须看到受管块标记（否则「写对了但没上」），
+	// 且加载到容器里的**确实是内联规则**（不是某个 include 的旁路文件）。
 	dump, dumpErr := dockerExec(container, "nginx", "-T")
 	if dumpErr != nil {
 		t.Fatalf("容器内 nginx -T 失败: %v %s", dumpErr, dump)
 	}
 	if !strings.Contains(dump, beginCustomRewriteMarker()) {
 		t.Fatalf("nginx -T 未包含受管块标记，说明未加载")
+	}
+	if !strings.Contains(dump, "rewrite ^/news/(.*)$ /articles/$1.html last;") {
+		t.Fatalf("nginx -T 里没有内联 rewrite 规则，说明规则未随 vhost 生效")
 	}
 
 	// --- remove：恢复 404 且 vhost 回到建站时形态 ---
@@ -182,14 +180,14 @@ func TestDockerNginxCustomRewrite(t *testing.T) {
 	if got := readText(t, vhostPath); got != created {
 		t.Fatalf("remove 后 vhost 应与建站时逐字节一致:\n期望:\n%s\n实际:\n%s", created, got)
 	}
-	if _, err := os.Stat(setResult.IncPath); !os.IsNotExist(err) {
-		t.Fatalf("remove 后 .inc 应被删除（err=%v）", err)
+	if _, err := os.Stat(filepath.Join(stateDir, "rewrite.d")); !os.IsNotExist(err) {
+		t.Fatalf("remove 后不得留下 rewrite.d/.inc（err=%v）", err)
 	}
 	// 站点主体仍可用。
 	waitRW(t, "/", func(c int, _ http.Header, b string) bool {
 		return c == http.StatusOK && strings.Contains(b, rwHomeMark)
 	})
-	t.Logf("remove: /news/x -> 404，vhost 逐字节回到建站形态，.inc 已删除")
+	t.Logf("remove: /news/x -> 404，vhost 逐字节回到建站形态，无 rewrite.d/.inc 残留")
 }
 
 // beginCustomRewriteMarker 返回自定义伪静态受管块起始标记（与插件侧渲染逐字一致）。

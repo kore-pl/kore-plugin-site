@@ -3,6 +3,29 @@
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 
+## [0.11.1] - 2026-12-01
+
+### 修复
+
+- **伪静态规则改为「唯一落点 = vhost 内联受管块」，删除 `.inc` + include 方案（task-190）**：
+  0.11.0 会额外写 `<plugin-data>/rewrite.d/kore-site-<domain>.rewrite.inc`，但那个文件
+  **从未被任何 include 引用**——内核内容策略 `nginx.vhost.v2` 只剥离唯一固定的 WAF
+  include（`include /etc/nginx/conf.d/kore-waf-*.inc;`），其余 include 一律被 v1
+  「无条件拒绝 include」拒掉。也就是说：规则真正生效靠的一直是 vhost 内联块，`.inc`
+  只是一个没人读的旁路产物，还拖出「两处落点、失败一起回滚」的事务复杂度。
+  0.11.1 把它整体删除：不再创建 `rewrite.d/`、不再写 `.inc`、结果里不再返回
+  `inc_path` / `inc_class` / `included`；`set` 返回新增 `vhost_path` 便于前端显示落点。
+  回滚因此只剩一处（`applyEditWith` 的 vhost 备份），不会再出现半完成态。
+- **校验与内核 tokenizer 同口径**：`#` 只能出现在 token 起点（URI 里的 `#` 必须加引号）、
+  引号只能出现在 token 起点、拒绝 `${...}` 复合变量与 token 中间的 `{` / `}`。
+  这四类以前会被插件放行、但在内核校验/`nginx -t` 处报错——现在写入前就拒绝，
+  维持「过本校验 ⇒ 过内核策略」的性质。
+- **跨仓同源 golden**：新增 `TestRenderVHostMatchesKernelGoldens`，把 `renderVHost`
+  的输出与 `kore/internal/core/httpapi/testdata/site-rewrite-inline-vhost*.conf` 逐字节
+  钉死；kore 侧再用内核自己的 `pluginapi.ValidateNginxVHostV2Fragment` 校验同一批
+  fixture（正向），并把旧 include 方案与危险规则作为反例。
+
+
 ## [0.11.0] - 2026-12-01
 
 ### 新增
