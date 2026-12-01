@@ -41,6 +41,20 @@ type applyOption func(out commandOutcome, st siteState) *pluginapi.Error
 // 目标状态与现状字节一致时短路：不写盘、不跑 nginx，回 changed=false。
 // opts 只在命令真实失败时生效，用于把失败翻译得更可操作（不改变成功路径）。
 func (s *siteService) applyEdit(domain string, mutate func(*siteState) *pluginapi.Error, opts ...applyOption) (applyResult, siteState, *pluginapi.Error) {
+	return s.applyEditWith(domain, mutate, nil, opts...)
+}
+
+// applyVerifier 是「语法门通过、reload 之前」的第三方门（生效性/覆盖度）。
+//
+// 存在理由：`nginx -t` 只证明盘上那份配置语法对，不证明它就是我们期望被加载的那份。
+// 返回非 nil 即回滚本次写入并原样返回该错误；nil 表示通过或不可判定（dump 不可用）。
+// 只有需要「写得对且真的生效」的方法（自定义伪静态的四道门）才传入它，
+// 其余 L2 方法保持原三段式行为不变。
+type applyVerifier func() *pluginapi.Error
+
+// applyEditWith 是 applyEdit 的可验证版本：多一道 reload 前的生效性门。
+func (s *siteService) applyEditWith(domain string, mutate func(*siteState) *pluginapi.Error,
+	verify applyVerifier, opts ...applyOption) (applyResult, siteState, *pluginapi.Error) {
 	editMu.Lock()
 	defer editMu.Unlock()
 
@@ -99,6 +113,18 @@ func (s *siteService) applyEdit(domain string, mutate func(*siteState) *pluginap
 			return applyResult{}, st, perr
 		}
 		return applyResult{}, st, invalidParam("nginx 配置校验失败，已回滚: " + describeCommand(testOutcome))
+	}
+
+	// 门 3（可选）：生效性。语法通过 ≠ 期望的那份配置被加载；dump 里看不到本块标记
+	// 就是「写对了但没上」，必须在 reload 之前回滚，不能把未生效说成已生效。
+	if verify != nil {
+		if perr := verify(); perr != nil {
+			if rbErr := snap.restore(); rbErr != nil {
+				return applyResult{}, st, internalErr(fmt.Sprintf(
+					"生效性校验失败且回滚失败: %v；原因: %s", rbErr, perr.Message))
+			}
+			return applyResult{}, st, perr
+		}
 	}
 
 	reloadOutcome := s.runner.runReload()

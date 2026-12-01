@@ -39,6 +39,11 @@ func renderVHost(st siteState) []byte {
 	// root 之前，且必须早于本 server 内任何 return / rewrite（rewrite 模块按配置顺序
 	// 执行，位置错了会让跳转 server 短路 WAF）。glob 零匹配时 nginx -t 仍通过。
 	b.WriteString("    " + nginxWAFV2IncludeDirective + "\n")
+	// 自定义伪静态受管块：紧跟固定 WAF include 之后、root 之前。
+	// 位置契约与 WAF include 同向（ADR-0068 §3.2 第 2 条）：nginx 的 rewrite 模块按
+	// 配置顺序执行，块内 return/rewrite 必须早于本 server 内其它 return/rewrite，
+	// 同时必须晚于 WAF include，否则 WAF 会被自定义跳转短路。
+	writeCustomRewriteBlock(&b, st.RewriteCustom)
 	b.WriteString("    root " + st.Root + ";\n")
 	if len(st.Index) > 0 {
 		b.WriteString("    index " + strings.Join(st.Index, " ") + ";\n")
@@ -80,17 +85,38 @@ func writeSSLBlock(b *strings.Builder, s *sslState) {
 
 // writeContentBlock 写出 location / 主处理：反代与伪静态互斥（两者都占用
 // location /，同时存在会让 nginx -t 直接报 duplicate location）。
+//
+// 自定义伪静态自带前缀式 `location /`（或 `^~ /`）时，默认的 `location /`
+// 也属同一槽位：此时不再生成默认块，由用户文本持有该槽位（set 已保证与模板互斥）。
 func writeContentBlock(b *strings.Builder, st siteState) {
 	switch {
 	case st.Proxy != nil:
 		writeProxyBlock(b, st.Proxy)
 	case st.Rewrite != rewriteNone:
 		writeRewriteBlock(b, st.Rewrite)
+	case len(st.RewriteCustom) > 0 && hasCustomRootLocation(st.RewriteCustom):
+		// 自定义块已提供 location /：不生成默认块，避免 duplicate location。
 	default:
 		b.WriteString("    location / {\n")
 		b.WriteString("        try_files $uri $uri/ =404;\n")
 		b.WriteString("    }\n")
 	}
+}
+
+// writeCustomRewriteBlock 写出自定义伪静态的受管块（server 级）。
+//
+// 块体逐行照抄已校验的文本（保留用户缩进 + 统一 4 空格缩进），首尾用固定标记括起，
+// 解析侧据此还原——与其它受管块同一套「vhost 是唯一事实来源」的机制。
+// 空文本不写块：remove 之后重渲染必须逐字节回到原状（幂等）。
+func writeCustomRewriteBlock(b *strings.Builder, lines []string) {
+	if len(lines) == 0 {
+		return
+	}
+	b.WriteString("    " + beginMarker(blockKeyRewriteCustom) + "\n")
+	for _, line := range lines {
+		b.WriteString("    " + line + "\n")
+	}
+	b.WriteString("    " + endMarker(blockKeyRewriteCustom) + "\n")
 }
 
 // writeProxyBlock 写入反向代理 location，ws=true 时补 WebSocket 升级头。

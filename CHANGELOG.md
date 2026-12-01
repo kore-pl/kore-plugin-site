@@ -3,6 +3,41 @@
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 
+## [0.11.0] - 2026-12-01
+
+### 新增
+
+- **自定义伪静态（`site.rewrite.get` / `site.rewrite.set` / `site.rewrite.remove`）**：
+  站点详情可维护手写 rewrite 规则（竞品 BT / 1Panel 都有这个面，也是迁移伪静态的前置
+  能力）。与既有固定模板的 `site.getRewrite` / `site.setRewrite` 并存——模板管
+  `location /` 的常见形态，本组方法管模板覆盖不到的手写规则。
+  - **生效面**：vhost 内联受管块 `# >>> kore-site:rewrite-custom >>>`，位置在固定 WAF
+    include 之后、`root` 之前（= 早于本 server 内任何 `return` / `rewrite`，且不与 WAF
+    include 冲突）。自带 `location /`（或 `^~ /`）时默认静态块自动让位，不会再撞
+    `duplicate location`。
+  - **受控产物**：`<plugin-data>/rewrite.d/kore-site-<domain>.rewrite.inc`，类目
+    `nginx.site.rewrite.d`（目录 / 后缀 `.inc` / 权限 0640 / 上限 32 KiB 在这里定义一次）；
+    原子写，vhost 应用失败时与 vhost 一起回滚。
+  - **四道门**：写 → `nginx -t` → `nginx -T`（受管块标记必须出现在已加载配置里）→
+    reload；任一门失败回滚 vhost 与 `.inc` 并回 `E_INVALID` / `E_CONFLICT` / `E_UPSTREAM`。
+  - **白名单**：只放行 `location` / `if` / `rewrite` / `return` / `try_files`，上下文与内核
+    `nginx.vhost.v1/v2` 逐条对齐（`rewrite` 只在 location/if、`return` 只在 server/location、
+    `if` 只在 location、`try_files` 只在 location）；`include` / `load_module` / `root` /
+    `alias` / `proxy_pass` / `fastcgi_pass` / `access_log` / Lua·Perl·njs 族一律拒绝，
+    绝对文件系统路径与 `..` 一律拒绝。上限：32 KiB / 100 行 / 单行 512 字符。
+  - 与既有槽位互斥：规则自带 `location /` 时自动清除反向代理（同槽位）；与固定模板
+    模板同时占用 `location /` 时**明确拒绝**并提示先 `site.setRewrite template=none`。
+
+### 测试
+
+- 单测 `rewrite_custom_test.go`：26 条拒绝面（危险指令 / 绝对路径 / 上下文越界 / 结构
+  错误）+ 迁移正例 + 落点与位置契约 + 幂等（同文本重设短路、块不叠加）+ 语法门失败回滚
+  （vhost 与 `.inc` 同时回滚）+ 第四道门（`nginx -T` 缺标记回滚）+ remove 逐字节恢复 +
+  槽位互斥 + 长度上限。
+- E2E `tests/e2e/site_rewrite_e2e_test.go`（`-tags e2e`）：隔离 `nginx:alpine` 容器上跑
+  create → set → `curl /old-path/` 301 → `curl /news/x` 命中被 rewrite 的真实文件 200 →
+  remove → 404 且 vhost 逐字节回到建站形态；docker 不可用时整体 skip。
+
 ## [0.10.2] - 2026-12-01
 
 ### 新增

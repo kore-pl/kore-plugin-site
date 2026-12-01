@@ -35,6 +35,12 @@ var verbRegistry = map[string]verbHandler{
 	"setPHP":        setPHPHandler,
 	"unsetPHP":      unsetPHPHandler,
 	"getPHP":        getPHPHandler,
+	// 自定义伪静态（迁移自 BT / 1Panel 的手写规则）：与固定模板的 getRewrite /
+	// setRewrite 并存，互不替代——模板管 location / 的常见形态，这组管手写规则。
+	// 点分命名沿用内核 methodPattern 的多段口径（每段小写开头，域段必须是 site）。
+	"rewrite.get":    getCustomRewriteHandler,
+	"rewrite.set":    setCustomRewriteHandler,
+	"rewrite.remove": removeCustomRewriteHandler,
 }
 
 // handleSiteVerb 按注册表执行方法；未注册的方法回 E_NOTFOUND。

@@ -27,6 +27,7 @@ func parseSiteState(domain, content string) siteState {
 	blocks := scanBlocks(content)
 	st.SSL = parseSSLState(blocks)
 	st.Rewrite = parseRewriteTemplate(blocks)
+	st.RewriteCustom = parseCustomRewriteBlock(blocks)
 	st.Proxy = parseProxyState(blocks)
 	st.Redirects = parseRedirectRules(blocks)
 	st.Auth = parseAuthState(content)
@@ -221,4 +222,30 @@ func parseIndexDirective(content string) []string {
 // defaultIndexFiles 是未设置 index 时的标准默认文档列表。
 func defaultIndexFiles() []string {
 	return []string{"index.html", "index.htm", "index.php"}
+}
+
+// parseCustomRewriteBlock 从受管块还原自定义伪静态文本（行级、去渲染缩进）。
+//
+// 渲染侧统一加 4 空格缩进（writeCustomRewriteBlock），这里原样剥掉；其余缩进属于
+// 用户文本本身，必须保留——否则 get 回读与 set 输入不一致，重渲染不再幂等。
+// 空块（只有空白行）返回 nil，与「未启用」等价。
+func parseCustomRewriteBlock(blocks []blockEntry) []string {
+	body, ok := findBlock(blocks, blockKeyRewriteCustom)
+	if !ok {
+		return nil
+	}
+	lines := make([]string, 0, len(body))
+	for _, line := range body {
+		lines = append(lines, strings.TrimRight(strings.TrimPrefix(line, "    "), " \t"))
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	return lines
 }

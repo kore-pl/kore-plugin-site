@@ -25,6 +25,10 @@ const (
 	blockKeyHTTPRedirect   = "http-redirect"
 	blockKeyPHP            = "php"
 	blockKeyRedirectPrefix = "redirect:"
+	// blockKeyRewriteCustom 是自定义伪静态（site.rewrite.set）的受管块。
+	// 与 blockKeyRewrite（固定模板）分开：模板块在 location / 内，本块是 server 级，
+	// 位置在固定 WAF include 之后、root 之前（早于本 server 内任何 return/rewrite）。
+	blockKeyRewriteCustom = "rewrite-custom"
 )
 
 // phpState 是已启用的 PHP-FPM 配置。Socket 是唯一事实来源（写进 fastcgi_pass），
@@ -78,6 +82,10 @@ type siteState struct {
 	Proxy     *proxyState
 	Redirects []redirectRule
 	Auth      *authState
+	// RewriteCustom 是自定义伪静态的 server 级受管块行（已过白名单校验、保留用户缩进）。
+	// 与 Rewrite（固定模板枚举）正交：Rewrite 决定 location / 的处理方式，本字段是
+	// 额外的 server 级 location/return 规则；两者都想占 location / 时由 set 明确拒绝。
+	RewriteCustom []string
 	// PHP 与 Rewrite 正交：PHP 站既需要 location / 的美化链接，也需要
 	// location ~ \.php$ 交给 FPM，两者必须并存（不是二选一）。
 	PHP *phpState

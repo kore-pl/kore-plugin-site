@@ -1,7 +1,7 @@
 {
   "id": "site",
   "name": "Nginx 站点管理插件",
-  "version": "0.10.2",
+  "version": "0.11.0",
   "protocol": "kore.plugin.v1",
   "lifecycle": "resident",
   "depth_level": "production",
@@ -98,7 +98,10 @@
     "site.traffic": "system:read",
     "site.setPHP": "system:admin",
     "site.unsetPHP": "system:admin",
-    "site.getPHP": "system:read"
+    "site.getPHP": "system:read",
+    "site.rewrite.get": "system:read",
+    "site.rewrite.set": "system:admin",
+    "site.rewrite.remove": "system:admin"
   },
   "triggers": [],
   "requires_kore": ">=0.1.15 <0.2.0",
