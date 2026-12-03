@@ -101,7 +101,10 @@
     "site.getPHP": "system:read",
     "site.rewrite.get": "system:read",
     "site.rewrite.set": "system:admin",
-    "site.rewrite.remove": "system:admin"
+    "site.rewrite.remove": "system:admin",
+    "site.import.scan": "system:read",
+    "site.import.finalize": "system:read",
+    "site.import.rewriteParse": "system:read"
   },
   "triggers": [],
   "requires_kore": ">=0.1.15 <0.2.0",
