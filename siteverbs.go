@@ -41,11 +41,6 @@ var verbRegistry = map[string]verbHandler{
 	"rewrite.get":    getCustomRewriteHandler,
 	"rewrite.set":    setCustomRewriteHandler,
 	"rewrite.remove": removeCustomRewriteHandler,
-	// 站点迁移扫描：内核只做特权只读宿主适配（读外部面板文件），
-	// 解析与「能不能搬过来」的业务判定全部在本插件。
-	"import.scan":         importScanHandler,
-	"import.finalize":     importFinalizeHandler,
-	"import.rewriteParse": importRewriteParseHandler,
 }
 
 // handleSiteVerb 按注册表执行方法；未注册的方法回 E_NOTFOUND。

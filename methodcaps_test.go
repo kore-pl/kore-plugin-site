@@ -9,9 +9,8 @@ import (
 
 // expectedBusinessMethods 是本仓业务方法总数（0.3.x 的 16 个 + 0.4.0 clone +
 // 0.4.1 setPassword/clearPassword + 0.6.0 setPHP/unsetPHP/getPHP + 0.11.0
-// rewrite.get/rewrite.set/rewrite.remove + 迁移解析 import.scan/import.finalize/
-// import.rewriteParse = 29）。
-const expectedBusinessMethods = 29
+// rewrite.get/rewrite.set/rewrite.remove = 26）。
+const expectedBusinessMethods = 26
 
 // expectedConfigMethods 是配置面板通用契约的两个方法：由 methods.go 的 dispatch 直接分发
 // （`<id>.config.get` / `<id>.config.set`），**不走 verbRegistry**。
@@ -33,10 +32,6 @@ var expectedReadMethods = map[string]struct{}{
 	"list": {}, "status": {}, "get": {}, "getRewrite": {}, "traffic": {}, "getPHP": {},
 	// 自定义伪静态只读回读（读 vhost 受管块，不跑 nginx、不写盘）。
 	"rewrite.get": {},
-	// 站点迁移解析：只解析内核传来的原文，不读宿主文件、不写盘、不碰 nginx。
-	"import.scan":         {},
-	"import.finalize":     {},
-	"import.rewriteParse": {},
 }
 
 // privilegedCapabilitySet 是内核唯一白名单（internal/core/registry/validate.go：
