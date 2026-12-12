@@ -3,6 +3,27 @@
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 
+## [0.12.0] - 2026-12-12
+
+### 新增
+
+- **受控目录预置 root-action（site-dir-provision，ADR-0079 方案 A R3）**：info.json
+  声明 dir_provision = {target_template:"<install>/sites/<domain>", mode:"0755",
+   owner_source:"plugin_identity"}、writes_host=false，不执行外部命令、不写
+   changes.jsonl（安装内 A 圈自管，回滚靠 rm -rf <install>）；requires_kore
+   下界抬到 >=0.1.19（上界 <0.2.0 不变），pkg/pluginapi 依赖同步到 v0.6.3。
+- **默认站点根动态化**：注入合法 KORE_INSTALL_DIR 时，未显式传 root 的新站默认落在
+   <install>/sites/<domain>（与 R2 受控目录预置和 SDK 站点根策略同布局）；未注入或注入值
+   非法（相对路径 / .. / 非规范 / 控制字符 / 软链特征）时安全回退 /var/www/<domain>。
+   显式 root 永远优先，既有站点不迁移；default_root_base / outside_install 提示同步。
+
+### 测试
+
+- roots_test.go 增正例（注入取安装内根、未注入回退 /var/www、显式 root 优先、
+   安装内根过 SDK NginxPolicyWithSiteRoots 形状）与反例（.. / 相对 / 控制字符 /
+   软链特征一律安全回退），既有测试零回归。
+
+
 ## [0.11.1] - 2026-12-01
 
 ### 修复

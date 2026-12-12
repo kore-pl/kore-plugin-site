@@ -147,7 +147,8 @@ type siteStatusResult struct {
 }
 
 // siteParams 是站点方法的入参。DefaultServer 仅用于识别并拒绝抢占默认站点；
-// Root 与 Port 为可选覆盖，缺省为 /var/www/<domain> 与 80。
+// Root 与 Port 为可选覆盖：Root 缺省时由 defaultSiteRoot 决定（注入合法
+// KORE_INSTALL_DIR 取 <install>/sites/<domain>，否则回退 /var/www/<domain>），Port 缺省 80。
 // PHPVersion 省略 = 纯静态站；"auto" = 用探测到的最高版本；"8.3" = 必须命中该版本。
 type siteParams struct {
 	Domain        string `json:"domain"`
@@ -187,8 +188,11 @@ const (
 	defaultVHostDir = "/etc/nginx/conf.d"
 	// vhostDirEnv 是 conf.d 目录的环境变量覆盖项，供测试与自定义布局使用。
 	vhostDirEnv = "KORE_SITE_CONF_DIR"
-	// defaultRoot 是未指定 root 时的站点文档根模板（%s 替换域名）。
+	// defaultRoot 是未注入 KORE_INSTALL_DIR 时的**回退**站点文档根模板（ADR-0069，%s 替换域名）。
 	defaultRoot = "/var/www/%s"
+	// installSiteRoot 是注入合法 KORE_INSTALL_DIR 时的默认站点文档根模板（ADR-0079 R3）。
+	// 占位符顺序：安装根、域名；与 SDK 的 DirProvisionTargetTemplate 同布局。
+	installSiteRoot = "%s/sites/%s"
 	// defaultPort 是未指定端口时的监听端口。
 	defaultPort = 80
 	// defaultTLSPort 是未指定 tls_port（以及旧 vhost 未记录端口）时的 TLS 监听端口。

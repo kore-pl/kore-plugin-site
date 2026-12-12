@@ -12,9 +12,9 @@ import (
 // 本文件守着四件事（缺一条就是「声明与代码漂移」）：
 //
 //  1. info.json 的 root_actions 与代码真正调用的 id 集合**双向相等**且顺序一致；
-//  2. exec 动作能过 ADR-0022 的协议校验；file_write / file_delete 动作能过
-//     ADR-0052 / ADR-0053 的协议校验——pluginapi v0.3.0 起 SDK 自带 FileWrite /
-//     FileDelete 字段，这里直接调 pluginapi.ValidateRootAction，**不再有 skip 分支**；
+//  2. exec 动作能过 ADR-0022 的协议校验；file_write / file_delete / dir_provision
+//     动作能过 ADR-0052 / ADR-0053 / ADR-0079 的协议校验——直接调
+//     pluginapi.ValidateRootAction，**不再有 skip 分支**；
 //  3. nginx 形状没有 Tail ⇒ 运行时追加任何 token 都必须被拒；
 //  4. vhost 写/删是 file_write / file_delete（不 exec），声明去掉即 FAIL（反例自证的常驻靶子）。
 
@@ -59,9 +59,11 @@ func TestRootActionsDeclared(t *testing.T) {
 		t.Fatalf("类别目录漂移：SDK=%q、本仓常量=%q（文件会被写到两个目录之一）", class.Dir, nginxConfDDir)
 	}
 
-	if len(m.RootActions) != len(codeRootActionIDs) {
-		t.Fatalf("声明 %d 条、代码调用 %d 条，必须相等（声明=%v 代码=%v）",
-			len(m.RootActions), len(codeRootActionIDs), actionIDsOf(m.RootActions), codeRootActionIDs)
+	wantDeclared := append(append([]string{}, codeRootActionIDs...), declaredOnlyRootActionIDs...)
+	if len(m.RootActions) != len(wantDeclared) {
+		t.Fatalf("声明 %d 条、期望 %d 条（代码调用 %d + 内核侧受控原语 %d），必须相等（声明=%v 期望=%v）",
+			len(m.RootActions), len(wantDeclared), len(codeRootActionIDs), len(declaredOnlyRootActionIDs),
+			actionIDsOf(m.RootActions), wantDeclared)
 	}
 
 	seen := make(map[string]bool, len(m.RootActions))
@@ -70,9 +72,25 @@ func TestRootActionsDeclared(t *testing.T) {
 			t.Fatalf("root_actions id=%q 重复声明", action.ID)
 		}
 		seen[action.ID] = true
-		if index >= len(codeRootActionIDs) || action.ID != codeRootActionIDs[index] {
-			t.Fatalf("root_actions[%d] id=%q 与 codeRootActionIDs[%d]=%q 不一致（声明顺序即代码顺序）",
-				index, action.ID, index, codeRootActionIDs[index])
+		if index >= len(wantDeclared) || action.ID != wantDeclared[index] {
+			t.Fatalf("root_actions[%d] id=%q 与 wantDeclared[%d]=%q 不一致（声明顺序即对照顺序）",
+				index, action.ID, index, wantDeclared[index])
+		}
+		if action.DirProvision != nil {
+			// dir_provision：安装内 A 圈受控目录预置（ADR-0079 R3），插件不调用、不写宿主。
+			if len(action.Argv) != 0 || action.WritesHost || action.Target != "" ||
+				action.PurgeOp != nil || action.PurgeKind != "" {
+				t.Fatalf("dir_provision 动作 %q 不得声明 argv/target/写宿主/回滚原语：%+v", action.ID, action)
+			}
+			dp := action.DirProvision
+			if dp.TargetTemplate != pluginapi.DirProvisionTargetTemplate || dp.Mode != pluginapi.DirProvisionMode ||
+				dp.OwnerSource != pluginapi.DirProvisionOwnerSourcePluginIdentity {
+				t.Fatalf("dir_provision 形状漂移：%+v", dp)
+			}
+			if err := pluginapi.ValidateRootAction(action); err != nil {
+				t.Fatalf("root_actions[%d] id=%q 未过 ADR-0079 协议校验: %v", index, action.ID, err)
+			}
+			continue
 		}
 		if action.FileDelete != nil {
 			// file_delete：先钉死声明取值，再过 SDK 的 ADR-0053 协议校验；
@@ -173,6 +191,12 @@ func TestRootActionsShape(t *testing.T) {
 			}
 			if len(action.Argv) != 0 {
 				t.Fatalf("file_delete 动作 %q 不得有 argv（删除不执行外部命令）", action.ID)
+			}
+			continue
+		}
+		if action.DirProvision != nil {
+			if action.WritesHost || len(action.Argv) != 0 || action.Target != "" {
+				t.Fatalf("dir_provision 动作 %q 必须 writes_host=false 且无 argv/target：%+v", action.ID, action)
 			}
 			continue
 		}

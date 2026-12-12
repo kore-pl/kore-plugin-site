@@ -92,10 +92,12 @@ func (s *siteService) create(p siteParams) (siteCreateResult, *pluginapi.Error) 
 
 	// 真实生效 = 校验与重载都**真的执行且成功**。mode=off 时两条命令都被跳过，
 	// 配置虽然写进磁盘，但没有任何服务加载它——不能把「写盘成功」当「站点已建好」。
-	defaultRoot, _ := defaultSiteRoot(p.Domain)
+	// 默认根动态化（ADR-0079 R3）：未显式 root 时按 KORE_INSTALL_DIR 决定新站落点；
+	// 显式 root 已在 store.create / 落盘内容里优先，这里只用于结果回显的 default_root。
+	computedDefaultRoot, _ := defaultSiteRoot(p.Domain)
 	proposedRoot := p.Root
 	if strings.TrimSpace(proposedRoot) == "" {
-		proposedRoot = defaultRoot
+		proposedRoot = computedDefaultRoot
 	}
 	applied := testOutcome.ran && testOutcome.err == nil && reloadOutcome.ran && reloadOutcome.err == nil
 	result := siteCreateResult{
@@ -103,7 +105,7 @@ func (s *siteService) create(p siteParams) (siteCreateResult, *pluginapi.Error) 
 		Domain:        p.Domain,
 		VHostPath:     path,
 		Root:          proposedRoot,
-		DefaultRoot:   defaultRoot,
+		DefaultRoot:   computedDefaultRoot,
 		DefaultServer: false,
 		TestPassed:    testOutcome.ran && testOutcome.err == nil,
 		Reloaded:      reloadOutcome.ran && reloadOutcome.err == nil,

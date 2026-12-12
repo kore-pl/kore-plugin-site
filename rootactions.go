@@ -32,6 +32,10 @@ const (
 	// 没有目录写权限，那条路必然 DAC 失败；删除前内核强制备份进 <install>/data/backups，
 	// 账本 purge_op 恒为 file.restore，所以删除仍是可回滚动作。
 	rootActionVHostDelete = "vhost-delete"
+	// rootActionDirProvision 是受控目录预置（ADR-0079 R3 / ADR-0023 A 圈）：
+	// 插件只在 info.json 声明形状；domain 目录由内核 R2 在建站时按插件身份预置，
+	// 插件进程自己不调用它（也不提供删除 domain 目录的反向原语）。
+	rootActionDirProvision = "site-dir-provision"
 )
 
 // codeRootActionIDs 是代码**真正会调用**的动作 id，顺序即 info.json 的声明顺序。
@@ -45,3 +49,7 @@ var codeRootActionIDs = []string{
 	rootActionVHostWriteLegacy,
 	rootActionVHostDelete,
 }
+
+// declaredOnlyRootActionIDs 是只声明、由内核按请求执行的受控原语：插件进程不调用。
+// 与 codeRootActionIDs 拼接后即 info.json 的完整声明顺序，由单测双向守护。
+var declaredOnlyRootActionIDs = []string{rootActionDirProvision}
