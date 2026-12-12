@@ -3,6 +3,17 @@
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 
+## [0.12.1] - 2026-12-12
+
+### 修复
+
+- **`requires_kore` 下界抬到 `>=0.1.20`（上界 `<0.2.0` 不变）**：内核 v0.1.19 存在四位
+  mode 绕过缺陷（root-action 的 `dir_provision` / 文件写以四位数字传入时校验可被绕过），
+  v0.1.20 才修复（dpSpecialBits/dpModeBits 校验 + TestDirProvisionFourDigitModeBits）。
+  site 0.12.0 已声明 `site-dir-provision`（dir_provision，mode 0755），装到 v0.1.19 会命中
+  该缺陷；本次仅抬依赖下界收口协议兼容，代码逻辑与测试零改动。
+
+
 ## [0.12.0] - 2026-12-12
 
 ### 新增
